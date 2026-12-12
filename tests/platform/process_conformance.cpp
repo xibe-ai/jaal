@@ -627,6 +627,14 @@ int main() {
         sigemptyset(&block);
         sigaddset(&block, SIGTERM);
         ::pthread_sigmask(SIG_BLOCK, &block, &old_mask);
+#if JAAL_OS_LINUX
+        // What GitHub's containers hand a process: signal 32 (reserved by
+        // NPTL, so glibc's own calls can't set it) already ignored.
+        struct ksa { void (*h)(int); unsigned long flags; void (*r)(); unsigned long mask; };
+        ksa ign32{}, old32{};
+        ign32.h = SIG_IGN;
+        ::syscall(SYS_rt_sigaction, 32, &ign32, &old32, sizeof ign32.mask);
+#endif
 
         // SigIgn/SigBlk are hex masks in /proc; all zero means clean.
         auto p = posix_fixture::process::spawn(posix_fixture::sh(
@@ -637,6 +645,9 @@ int main() {
 
         ::pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
         ::sigaction(SIGINT, &old_int, nullptr);
+#if JAAL_OS_LINUX
+        ::syscall(SYS_rt_sigaction, 32, &old32, nullptr, sizeof old32.mask);
+#endif
         if (!got.empty()) {
             std::fprintf(stderr, "process conformance[posix_process]: child inherited ignored/blocked signals (%s)\n",
                          got.c_str());

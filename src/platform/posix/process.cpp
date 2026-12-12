@@ -85,6 +85,33 @@ struct pipe_pair {
 };
 
 #if JAAL_OS_LINUX
+/// In the forked child: every disposition back to the default, async-signal-
+/// safe. Linux takes the kernel call directly, because glibc's signal() and
+/// sigaction() refuse the signals NPTL reserves for itself (32, 33): a
+/// container runtime that hands those over ignored -- seen on GitHub's
+/// containers -- left every child of ours with them ignored too.
+void default_every_signal() noexcept {
+    struct kernel_sigaction {
+        void (*handler)(int);
+        unsigned long flags;
+        void (*restorer)();
+        unsigned long mask;
+    };
+    for (int sig = 1; sig < 65; ++sig) {
+        if (sig == SIGKILL || sig == SIGSTOP) continue;
+        kernel_sigaction sa{};
+        sa.handler = SIG_DFL;
+        ::syscall(SYS_rt_sigaction, sig, &sa, nullptr, sizeof sa.mask);
+    }
+}
+#else
+void default_every_signal() noexcept {
+    for (int sig = 1; sig < NSIG; ++sig)
+        if (sig != SIGKILL && sig != SIGSTOP) ::signal(sig, SIG_DFL);
+}
+#endif
+
+#if JAAL_OS_LINUX
 [[nodiscard]] int open_pidfd(::pid_t pid) {
     return static_cast<int>(::syscall(SYS_pidfd_open, pid, 0u));
 }
@@ -394,8 +421,7 @@ result<posix_process> posix_process::spawn(const process_spec& spec) {
         // (SIGPIPE, SIGINT while a foreground command runs). Inheriting them
         // makes a child that Ctrl-C cannot stop, or one that writes into a
         // closed pipe forever instead of dying.
-        for (int sig = 1; sig < NSIG; ++sig)
-            if (sig != SIGKILL && sig != SIGSTOP) ::signal(sig, SIG_DFL);
+        default_every_signal();
         {
             sigset_t none;
             sigemptyset(&none);
