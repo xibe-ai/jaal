@@ -42,7 +42,7 @@ and pulls them into one place.
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│ apps           agentty, servers, tools                        │
+│ apps           xibe, servers, tools                        │
 ├──────────────────────────────────────────────────────────────┤
 │ hosts          maya::tui (in maya)   headless   later: gui    │
 ├──────────────────────────────────────────────────────────────┤
@@ -302,7 +302,7 @@ struct commit_scrollback_ctors<Self> {
 
 `Cmd` inherits the mixins of every effect in its row. So
 `maya::Cmd<Msg>::commit_scrollback(n)` and `Cmd::CommitScrollback` still
-work, with **zero call-site changes in agentty**. And the factories only
+work, with **zero call-site changes in xibe**. And the factories only
 exist on a `Cmd` whose row contains the effect: a headless-only `Cmd` has no
 `commit_scrollback` at all. If two effects define the same name, that's an
 ambiguity error, which is what you want.
@@ -487,7 +487,7 @@ concept handles = requires(H& h, typename D::template type<Msg> e, context<Msg>&
 
   ```
   error: static assertion failed: jaal: host 'headless' cannot run effect
-         'commit_scrollback' required by program 'agentty::App'
+         'commit_scrollback' required by program 'xibe::App'
   ```
 
 - Dispatch is `std::visit` over a closed variant. No virtual calls, no
@@ -553,7 +553,7 @@ return fx::task<Msg>(path, [](Sink<Msg> out, std::stop_token st, std::string pat
   thread has nothing borrowed to outlive.
 - Every thread body is wrapped so an exception can't reach
   `std::terminate`. It's reported as an error Msg instead (the approach of
-  agentty's `isolated_thread`).
+  xibe's `isolated_thread`).
 - A task sees only its `Sink` and its stop token, never the kernel.
 
 ### 4.6 Mailbox
@@ -593,7 +593,7 @@ concept HostFor = Program<P> && requires(H& h) {
 ```
 
 The payoff: **a program can't run on a host that can't carry out its
-effects.** agentty returns terminal effects. A headless ACP host therefore
+effects.** xibe returns terminal effects. A headless ACP host therefore
 has to decide what `commit_scrollback` means for it, even if the answer is
 "nothing". It can't be forgotten.
 
@@ -1108,7 +1108,7 @@ static_assert(Clock<std::chrono::system_clock>);                         // must
 
 - Linux: GCC and Clang, x86-64 and aarch64
 - macOS: Apple Clang
-- Windows: MSVC, and llvm-mingw cross-compile (already used for agentty)
+- Windows: MSVC, and llvm-mingw cross-compile (already used for xibe)
 - Linux forcing `poll_platform`, so the generic POSIX backends stay honest
 - sanitizers on Linux Clang
 
@@ -1153,11 +1153,11 @@ Measured in `bench/`, checked before each release:
    - `detail::Runtime` becomes the terminal host; `run<P>` calls
      `jaal::run`
    - maya's tests pass unchanged
-6. **agentty.** Bump the maya submodule, build the binary, run focused
-   tests. Because of the constructor mixins, agentty's source shouldn't need
+6. **xibe.** Bump the maya submodule, build the binary, run focused
+   tests. Because of the constructor mixins, xibe's source shouldn't need
    changes. If a few test files poke at `Cmd::Variant` internals, they get a
    one-line fix.
-7. **Later.** agentty's ACP server mode moves onto the headless host, so
+7. **Later.** xibe's ACP server mode moves onto the headless host, so
    there's one turn loop instead of two. Then actors, when a real program
    needs them.
 
@@ -1182,13 +1182,13 @@ Answered since this was written (kept so the reasoning is visible):
    `on(model, event)` overloads, and a host's event type may be a variant
    ([decisions.md](decisions.md) D43, superseding D22).
 3. ~~**`Sendable` strictness.**~~ Settled: strict, with explicit per-type
-   opt-ins. It found a real race in agentty on its first run
+   opt-ins. It found a real race in xibe on its first run
    ([decisions.md](decisions.md) D7).
 
 Still open:
 
-4. **Compile time.** agentty's `Msg` is a large variant, and every Cmd
+4. **Compile time.** xibe's `Msg` is a large variant, and every Cmd
    instantiation multiplies it by the row size. Measured so far: the deep
-   `Sendable` check on agentty's real `Msg` costs about 4 s in one TU,
-   mostly agentty's own headers. The full build-time cost of moving maya
+   `Sendable` check on xibe's real `Msg` costs about 4 s in one TU,
+   mostly xibe's own headers. The full build-time cost of moving maya
    onto jaal still needs measuring.

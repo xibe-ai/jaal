@@ -25,9 +25,9 @@
 //
 // But it left loop_bound<T> unusable. A token could only come from the
 // kernel, and the kernel never passed one to update() or view() — so in
-// jaal, maya and agentty combined, the number of loop_bound<T> in
+// jaal, maya and xibe combined, the number of loop_bound<T> in
 // production code was zero. A guarantee nothing can adopt protects nothing:
-// all 68 of maya's thread_locals and all 25 of agentty's stayed raw.
+// all 68 of maya's thread_locals and all 25 of xibe's stayed raw.
 //
 // on_loop(f) closes that gap without opening the one the old comment
 // feared. It mints a token only after asking "is the calling thread a

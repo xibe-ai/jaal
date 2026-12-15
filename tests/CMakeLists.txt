@@ -443,7 +443,7 @@ jaal_compile_fail(NAME report_not_in_out SOURCE compile_fail/kernel.cpp CASE 11
 
 # optional-hook near-miss (init/subscribe/subs_key with drifted signature).
 # Without check_hooks<P>() these would silently pass and the kernel would
-# use the default (blank Model, no subs) — the AgenttyApp::init bug. The
+# use the default (blank Model, no subs) — the XibeApp::init bug. The
 # static_assert names the hook by name so the message is actionable.
 jaal_compile_fail(NAME hook_drifted_init     SOURCE compile_fail/kernel.cpp CASE 12
                   MATCH "P::init is declared but its signature doesn't match")
@@ -454,7 +454,7 @@ jaal_compile_fail(NAME hook_drifted_subs_key SOURCE compile_fail/kernel.cpp CASE
 
 # host optional hooks: the exact scar that hit maya's terminal_host::attach
 # (took host_context<base>& instead of the derived context, silently
-# skipped by jaal::run, agentty took no keys). Same near-miss trick as
+# skipped by jaal::run, xibe took no keys). Same near-miss trick as
 # check_hooks, applied to the host side.
 jaal_compile_fail(NAME host_drifted_attach   SOURCE compile_fail/kernel.cpp CASE 15
                   MATCH "H::attach is declared but its signature doesn't accept")
@@ -467,7 +467,7 @@ jaal_compile_fail(NAME host_drifted_wait_hint SOURCE compile_fail/kernel.cpp CAS
 # template on every real renderer, so the host-side check was blind to its
 # most important hook. meta/declares.hpp probes the NAME (poison-pill
 # ambiguity), which is shape-blind by construction. Case 19 pins the
-# inherited-hook path, the general form of the maya/agentty scar.
+# inherited-hook path, the general form of the maya/xibe scar.
 jaal_compile_fail(NAME hook_drifted_present  SOURCE compile_fail/kernel.cpp CASE 17
                   MATCH "H::present is declared but its signature doesn't match")
 jaal_compile_fail(NAME hook_overloaded_view  SOURCE compile_fail/kernel.cpp CASE 18
@@ -482,7 +482,7 @@ add_test(NAME layering
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/layering/check.cmake)
 set_tests_properties(layering PROPERTIES LABELS "static")
 
-# ── bottom layer: jaal names nothing above it (maya, agentty) ─────────────────
+# ── bottom layer: jaal names nothing above it (maya, xibe) ─────────────────
 add_test(NAME layering_upward
          COMMAND ${CMAKE_COMMAND}
                  -DROOT=${PROJECT_SOURCE_DIR}

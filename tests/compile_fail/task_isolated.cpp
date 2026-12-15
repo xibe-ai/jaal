@@ -1,7 +1,7 @@
 // task_isolated shares task's safety contract. These prove it, because the
 // two are separate factories and a future refactor could easily relax one.
 //
-// agentty runs every device login and every thread load on this path, so
+// xibe runs every device login and every thread load on this path, so
 // "isolated" must not quietly mean "less checked".
 #include <jaal/jaal.hpp>
 

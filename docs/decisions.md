@@ -103,7 +103,7 @@ is exactly how real bugs hide. P1061 made the deep check possible without
 reflection. Classes jaal can't see inside must opt in explicitly, so every
 unchecked type is a visible, commented claim.
 
-**Cost.** Needs GCC 16 / clang 22. It found a real race in agentty
+**Cost.** Needs GCC 16 / clang 22. It found a real race in xibe
 (`LazyBytes`, 19 TSan reports → 0) on its first run against real code.
 
 *Refined by [D47](#d47-a-tuple-protocol-is-an-interface-not-a-list-of-fields):
@@ -545,7 +545,7 @@ runtime on every call, in every build. No debug-only checks.
    a global or static `guarded` named from inside another's body, and a
    runtime level checker (a per-thread stack, `lock_order_error`) closed
    it. That checker only fired after a thread walked into an inversion, on
-   a path a test happened to run. agentty shipped two that way: a leaf
+   a path a test happened to run. xibe shipped two that way: a leaf
    cache whose body refreshed a token behind a ranked lock, and a logger
    whose rotation lock was taken from inside any other lock's body once
    the log reached 32 MB. Both aborted users' sessions, neither in CI.
@@ -720,8 +720,8 @@ message down that tree to its leaf, and each leaf needs its own
 template <> inline constexpr bool jaal::handled_as_group<StreamMsg> = true;
 ```
 
-**Why a tree at all.** Measured on agentty's real shape (232 message types).
-A flat `Msg` with every leaf inline was what agentty had first, and their own
+**Why a tree at all.** Measured on xibe's real shape (232 message types).
+A flat `Msg` with every leaf inline was what xibe had first, and their own
 comment records the cost: `sizeof(Msg)` pinned by the heaviest leaf, an N×N
 dispatch table, and **~19 s to rebuild after touching one leaf**. So they
 hand-grouped the leaves into 20 domain variants with a reducer per TU. A
@@ -833,7 +833,7 @@ closed a 55 ns gap. The only win was not doing the work.
 **Why a key and not a hash.** A hash can collide, and a collision here keeps
 a STALE subscription running — a timer that should have stopped, a router
 for a closed panel — silently. Equality can't be wrong in that direction.
-It's the same shape agentty's `subscribe()` already has: it reads about a
+It's the same shape xibe's `subscribe()` already has: it reads about a
 dozen fields of a 665-line model.
 
 **The rule, and the part that bites.** `subs_key` must cover everything
@@ -865,7 +865,7 @@ same step, in the order the effects were returned, the same way it handles
 `send`, `now` and `random`. A `void` handle() is unchanged. A handle()
 that returns anything else is a compile error that names the rule.
 
-**Why.** Moving agentty onto jaal turned up one effect that doesn't fit
+**Why.** Moving xibe onto jaal turned up one effect that doesn't fit
 "describe it and forget it": running a code block on the real tty. The
 terminal is torn down, the child (sudo, an editor, a pager) gets the tty,
 the user interacts with it, and the program needs to know how it exited.
@@ -1015,7 +1015,7 @@ as "this program opted out", and jaal proceeds quietly with a default. That
 is the worst failure shape available: the code is right there, it looks
 called, and the symptom lands somewhere else entirely.
 
-It shipped twice in the same month. agentty's `init` kept an older
+It shipped twice in the same month. xibe's `init` kept an older
 `pair<Model,Cmd> init()` signature after the hook became `Cmd init(Model&)`;
 the kernel value-initialised a blank Model and every setting and thread
 `init()` had just loaded was discarded. maya's `terminal_host::attach` took
@@ -1179,7 +1179,7 @@ claims it is safe. The comment in `fields.hpp` already said tuple-likes
 were excluded; the code didn't check.
 
 **Cost.** An all-public struct that also publishes a tuple protocol now
-needs an opt-in (none known in jaal, maya or agentty). `stdshape.hpp`
+needs an opt-in (none known in jaal, maya or xibe). `stdshape.hpp`
 includes `<complex>` and `<ranges>`: about 13k more preprocessed lines
 through `jaal.hpp`. Any tuple-like std type a future standard adds is
 opaque until it gets a line in the shape table.

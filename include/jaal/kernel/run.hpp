@@ -310,7 +310,7 @@ using host_context = basic_host_context<host_event_t<H>>;
 // silently skipped when the callable shape doesn't fit. That once bit
 // maya's `terminal_host::attach`: it took `host_context<base_host>&`
 // instead of `host_context<terminal_host>&`, so a derived context never
-// matched, attach never ran, and agentty took no keys until a user filed
+// matched, attach never ran, and xibe took no keys until a user filed
 // a bug.
 //
 // The trick from core/program.hpp's check_hooks: pair each

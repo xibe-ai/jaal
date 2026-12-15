@@ -309,7 +309,7 @@ It prints one line per preset and exits non-zero if any fails. About
 
 Linux and macOS run the whole suite on real hardware, under the debug,
 clang, asan, tsan and release presets. Windows builds natively with MSYS2
-clang64 and runs the core/kernel/reactor suite (maya + agentty execute
+clang64 and runs the core/kernel/reactor suite (maya + xibe execute
 their full suites against it); the wine matrix remains as the historical
 verification, and a native Windows preset for `scripts/check.sh` is the
 remaining gap.

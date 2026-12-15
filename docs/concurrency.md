@@ -339,8 +339,8 @@ public:
 The three bullets above, minus the last one, were the original design. They
 are sound, and they made `loop_bound<T>` **unusable**: a token could only come
 from the kernel, and the kernel passed one to nothing. Across jaal, maya and
-agentty the number of `loop_bound<T>` in production code was **zero**. All 68
-of maya's `thread_local`s and all 25 of agentty's stayed raw, each asserting
+xibe the number of `loop_bound<T>` in production code was **zero**. All 68
+of maya's `thread_local`s and all 25 of xibe's stayed raw, each asserting
 P1 in a comment — exactly the state §1.2 calls the problem.
 
 A guarantee nothing can adopt protects nothing. So the kernel now arms a
@@ -368,7 +368,7 @@ instead of silently rendering from an empty copy.
 
 This is the largest migration item and doesn't need to happen at once.
 `thread_local` keeps working. `loop_bound` is how new code, and code that's
-touched, gets the check. agentty has started: the four render-path
+touched, gets the check. xibe has started: the four render-path
 `thread_local`s in `agent_timeline.cpp` and `tool_body_preview.cpp` are
 `loop_bound<T>` now, and their allowlist grants are gone.
 
@@ -442,7 +442,7 @@ On a plain struct it is checked field by field, as declared:
 | a class with its own tuple protocol | never, unless it opts in |
 | anything else | never: a writable field is a race |
 
-A class jaal can't see inside opts in with `sync_opt_in` (agentty spells it
+A class jaal can't see inside opts in with `sync_opt_in` (xibe spells it
 `MAYA_SYNC`). An opted-in field still has to be const unless the type can't
 be assigned, because assigning the whole field is a write.
 
@@ -606,7 +606,7 @@ socket read). Those stay a matter of care.
 
 This replaced a runtime checker (a per-thread stack of held levels that threw
 `lock_order_error`). That found an inversion only after a thread walked into
-it, and only on paths a test ran; agentty shipped two that way.
+it, and only on paths a test ran; xibe shipped two that way.
 
 ### 4.9 `once<T>` and `latch`-style results
 
@@ -669,7 +669,7 @@ documented).
 | shutdown waits out the grace on a blocked sender | the mailbox is closed before workers are joined, releasing blocked senders | A-runtime |
 | cycle keeps runtime alive (P2) | Sink can't be upgraded to strong | A |
 | worker destroys runtime, self-join (P2) | mailbox's only strong owner is the kernel | A |
-| exception kills process from a worker | every thread body is wrapped (from agentty's `isolated_thread`) | A |
+| exception kills process from a worker | every thread body is wrapped (from xibe's `isolated_thread`) | A |
 | detached thread leaks work at exit | isolated tasks get the stop token; the kernel requests stop | A |
 | stale state read from another thread | loop state is `loop_bound`; a worker can't get a token and aborts if it asks | A/B |
 | borrowed view inside a Msg | deep `Sendable` via structured binding packs | A |
@@ -692,13 +692,13 @@ stop that. It can make it visible:
    `.detach()`, `std::async`, `std::mutex`, `std::atomic`, `const_cast` and
    `thread_local` outside an allowlist file. The allowlist is the list of
    places a human has checked by hand. jaal's own `platform/` and `kernel/`
-   are on it. In maya and agentty, that list starts long and shrinks.
+   are on it. In maya and xibe, that list starts long and shrinks.
 
    Point it at **every tree in the chain**, not just jaal's. jaal running
    the check over its own sources says nothing about a consumer: maya can
-   park render state in a `thread_local` and agentty can spawn a bare
+   park render state in a `thread_local` and xibe can spawn a bare
    thread beside the loop, and jaal will never see either. Both were
-   audited in 2026-09; agentty had been running it for a while, maya had
+   audited in 2026-09; xibe had been running it for a while, maya had
    not, and maya is the layer with by far the most raw primitives (123
    uses: the render caches, the palette publish, the markdown async
    worker). Every one turned out to be deliberate and correct — which is
@@ -709,7 +709,7 @@ stop that. It can make it visible:
    only ever LOOKS UP the allowlist, so a grant whose justification is gone
    is silently ignored rather than reported — the exemption outlives the
    code, and the next person to add a mutex to that file inherits a pass
-   nobody granted them. Measured in agentty when it was added: 4 entries
+   nobody granted them. Measured in xibe when it was added: 4 entries
    named files that no longer existed, 28 granted primitives the file had
    stopped using.
 2. **TSan and ASan presets** run the whole test suite. They already exist in
@@ -718,7 +718,7 @@ stop that. It can make it visible:
    Drive the **real** subsystems, not just models of them. A harness that
    exercises a hand-written stand-in for a shared seam catches a mistake in
    the PATTERN; only linking the actual translation units catches a mistake
-   in the CODE, and the two drift. agentty keeps both
+   in the CODE, and the two drift. xibe keeps both
    (`race_harness_test` and `real_subsystem_race_test`) for that reason.
 3. **The simulated platform** runs concurrent tests under a seeded scheduler,
    so a race that shows up once in a thousand real runs shows up on a
@@ -732,7 +732,7 @@ stop that. It can make it visible:
   `[&]`. That's the price of the lifetime guarantee, and it only applies to
   code that crosses threads.
 - **Compile time.** Deep `Sendable` walks every field of every Msg type. It's
-  one expansion per struct and memoised, but agentty's Msg is big. Measure at
+  one expansion per struct and memoised, but xibe's Msg is big. Measure at
   migration step 5 (design.md 12).
 - **Copies.** Moving data across threads instead of sharing it costs moves,
   and occasionally copies. `shared<T>` covers the cases where that matters.

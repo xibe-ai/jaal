@@ -125,7 +125,7 @@ template <> inline constexpr bool jaal::sendable_opt_in<Point> = true;
 static_assert(Frozen<Point>);
 static_assert(Shareable<Point>);
 
-// ── agentty's real shape: LazyBytes, reduced ────────────────────────────
+// ── xibe's real shape: LazyBytes, reduced ────────────────────────────
 // A private class with mutable fields written by a const getter. Frozen
 // rejects it even after someone opts it into Sendable, because the two
 // opt-ins are separate claims.

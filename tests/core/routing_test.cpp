@@ -1,7 +1,7 @@
 // tests/core/routing_test.cpp — how a message finds its update.
 //
 // A small program has one flat Msg and one update per case. A big one
-// doesn't: agentty has 232 message types in 20 groups
+// doesn't: xibe has 232 message types in 20 groups
 //
 //   using ComposerMsg = std::variant<ComposerEnter, ComposerBackspace, ...>;
 //   using Msg         = std::variant<ComposerMsg, StreamMsg, ...>;

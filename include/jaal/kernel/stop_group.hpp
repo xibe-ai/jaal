@@ -38,7 +38,7 @@
 // stream bridges cancellation into an HTTP token; a delay wants
 // jaal::kernel::delay_for(st, d); a stop_callback can fire on it. A bare
 // atomic<bool> fits none of those without a poll loop, which is exactly the
-// bridge thread agentty was running for it.
+// bridge thread xibe was running for it.
 //
 // ADMISSION IS CLOSED BY stop_and_wait
 //

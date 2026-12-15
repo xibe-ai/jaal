@@ -2,7 +2,7 @@
 // jaal::children<Child, Parent, Wrap> — a keyed LIST of child programs.
 //
 // child<> (core/child.hpp) embeds ONE child in a fixed slot. Real apps hold
-// a variable number: agentty's sessions, a tab bar, an editor's open
+// a variable number: xibe's sessions, a tab bar, an editor's open
 // buffers, a file tree's expanded nodes. Each needs its own Model, its own
 // timers and streams, and messages routed back to the right one.
 //

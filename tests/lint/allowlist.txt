@@ -47,7 +47,7 @@ kernel/mailbox.hpp: mutex sink_access atomic condvar
 #
 # This is what makes loop_bound<T> usable at all: before it, a token could
 # only come from the kernel, the kernel passed one to nothing, and the count
-# of loop_bound<T> in jaal + maya + agentty was zero. See concurrency.md §4.5.
+# of loop_bound<T> in jaal + maya + xibe was zero. See concurrency.md §4.5.
 # `loop_arm`: arm_key_access and for_tests() are defined here.
 kernel/loop.hpp: loop_key thread_local loop_arm
 # The worker pool: threads, the job queue lock, and detached isolated threads.

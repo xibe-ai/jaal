@@ -15,7 +15,7 @@
 //     (b) the host has one whose signature drifted — a BUG, silently read
 //                                                    as (a).
 //
-// (b) has shipped twice: agentty's init() kept an older
+// (b) has shipped twice: xibe's init() kept an older
 // `pair<Model,Cmd> init()` shape and the kernel value-initialised a blank
 // Model over everything init() had just loaded; and maya's terminal_host
 // declared attach() against a base host_context, so a derived host never

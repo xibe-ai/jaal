@@ -29,7 +29,7 @@ struct MemberType     { struct f {}; };
 struct Absent         { void other(int); };
 struct Empty          { };
 
-// Inherited, which is the general form of the maya/agentty scar: the drift
+// Inherited, which is the general form of the maya/xibe scar: the drift
 // isn't even in the class you're looking at.
 struct Base             { template <class T> void f(T&); };
 struct Derived : Base   { };

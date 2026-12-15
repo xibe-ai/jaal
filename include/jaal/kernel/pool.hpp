@@ -206,7 +206,7 @@ public:
     // which pushed a host into wrapping its body in a shared_ptr purely to
     // satisfy the signature — an allocation and a shared owner invented to
     // work around the type, on exactly the code path where single ownership
-    // was the point. (agentty hit this with the ACP turn worker.)
+    // was the point. (xibe hit this with the ACP turn worker.)
     //
     // jaal::unique_function rather than std::move_only_function directly:
     // libc++ (Termux, Apple, llvm-mingw for Windows) doesn't ship the std
@@ -358,7 +358,7 @@ public:
     /// and "never waited for" makes the program's statics outlive-able by a
     /// thread the program cannot join, because jaal hands back no handle.
     ///
-    /// agentty hit exactly that: a `task_isolated` symbol scan walking a
+    /// xibe hit exactly that: a `task_isolated` symbol scan walking a
     /// `static vector<std::regex>` while main() returned and the CRT
     /// destroyed it. TSan named it precisely -- `~_NFA` on the main thread
     /// against `_M_dfs` on the worker -- and it reached users as an
@@ -380,7 +380,7 @@ public:
     /// "block right here until it finishes" — at whatever line the future
     /// happens to go out of scope, which is usually an early return or an
     /// unwind. The only escape is to ship the future somewhere you can afford
-    /// to block, and hosts do exactly that: agentty's MCP startup handed
+    /// to block, and hosts do exactly that: xibe's MCP startup handed
     /// timed-out connect futures to a detached waiter whose whole job was to
     /// absorb a destructor stall. That is a workaround for the primitive, so
     /// the primitive should not need one.
@@ -619,7 +619,7 @@ private:
                 try { cb(std::current_exception()); } catch (...) {}
             }
             // Never rethrown: a throwing task must not take the process
-            // down (agentty's isolated_thread learned this).
+            // down (xibe's isolated_thread learned this).
         }
     }
 

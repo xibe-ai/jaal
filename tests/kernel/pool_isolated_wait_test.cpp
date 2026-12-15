@@ -8,7 +8,7 @@
 // OWN world -- and jaal hands back no handle, so the program has no way to
 // wait for it either.
 //
-// agentty hit it: a task_isolated symbol scan walking a
+// xibe hit it: a task_isolated symbol scan walking a
 // `static std::vector<std::regex>` while main() returned and the CRT
 // destroyed it. TSan named the pair (~_NFA on main vs _M_dfs on the
 // worker); users saw an intermittent abort on Linux and 0xC0000005 on

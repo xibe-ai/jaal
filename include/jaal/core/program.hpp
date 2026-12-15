@@ -25,7 +25,7 @@
 //     overload (`template <class M> static Cmd update(Model&, M)`) can
 //     handle a family of cases.
 //   * Msg may be a variant OF VARIANTS, which is how a big app is organised
-//     (agentty: 232 message types in 20 domains, one reducer TU each). jaal
+//     (xibe: 232 message types in 20 domains, one reducer TU each). jaal
 //     routes down the tree to the leaves, so each leaf still gets its own
 //     checked update. A domain that would rather be handled in one place
 //     opts in by name — see handled_as_group below.
@@ -150,7 +150,7 @@ concept updates_case =
 
 // ── the routing plan ────────────────────────────────────────────────
 //
-// A big app doesn't have one flat Msg. agentty has 232 message types in 20
+// A big app doesn't have one flat Msg. xibe has 232 message types in 20
 // groups (`using ComposerMsg = std::variant<ComposerEnter, ...>`, and
 // `using Msg = std::variant<ComposerMsg, StreamMsg, ...>`), so that each
 // group's reducer lives in its own translation unit and touching one leaf
@@ -337,7 +337,7 @@ concept has_init_flags = has_flags<P> && requires(typename P::Model& m, const ty
 // shape. A hook whose SIGNATURE has drifted silently reads as "the program
 // doesn't have that hook" and jaal uses the default — a value-initialised
 // Model, no subscriptions, subs re-run every step. This has bitten twice:
-// AgenttyApp::init once returned std::pair<Model,Cmd> from an older shape
+// XibeApp::init once returned std::pair<Model,Cmd> from an older shape
 // (settings loaded then thrown away because the kernel value-initialised a
 // fresh Model), and maya's terminal_host::attach took a base host_context
 // instead of the derived one (attach never ran, no keys got in).
