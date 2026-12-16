@@ -76,6 +76,10 @@ struct sendable_policy {
         using S = s::shape_t<U>;
 
         if constexpr (sendable_opt_out<U>)                     return d::reject{};
+        // never Sendable, said outright: with only the shallow rules (MSVC,
+        // no P1061) jaal can't look inside to find the callable, and Edit
+        // read as Sendable there
+        else if constexpr (loop_only<U>)                       return d::reject{};
         else if constexpr (sendable_opt_in<U>)                 return d::accept{};
         else if constexpr (std::is_reference_v<T>)             return d::reject{};
         else if constexpr (std::is_pointer_v<U>
