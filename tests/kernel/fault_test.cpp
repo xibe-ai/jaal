@@ -68,6 +68,42 @@ int skip_keeps_model() {
     return 0;
 }
 
+// ── 1b. carry_on: no copy per message; a throw leaves the model as it was
+// left (the half-done line stays), reported, and the program keeps going.
+struct Counted {
+    static inline int copies = 0;
+    struct Model {
+        std::vector<std::string> lines;
+        Model() = default;
+        Model(const Model& o) : lines(o.lines) { ++copies; }
+        Model(Model&&) noexcept = default;
+        Model& operator=(const Model& o) { lines = o.lines; ++copies; return *this; }
+        Model& operator=(Model&&) noexcept = default;
+    };
+    struct Add { std::string s; }; struct Boom {};
+    using Msg = std::variant<Add, Boom>;
+    using Cmd = jaal::Cmd<Msg>;
+    static Cmd update(Model& m, Add a) { m.lines.push_back(a.s); return {}; }
+    static Cmd update(Model& m, Boom) { m.lines.push_back("half-done"); throw std::runtime_error("update failed"); }
+};
+
+int carry_on_keeps_going() {
+    recorded rec;
+    jaal::kernel::options opt;
+    opt.on_fault = fault_policy::carry_on;
+    opt.faults   = rec.handler();
+    jaal::headless<Counted> h(opt);
+    const int before = Counted::copies;
+    h.send(Counted::Add{"a"});
+    h.send(Counted::Boom{});
+    h.send(Counted::Add{"b"});
+    if (Counted::copies != before) return 151;      // the point: no copy per message
+    if (h.quit()) return 152;
+    if (h.model().lines != std::vector<std::string>{"a", "half-done", "b"}) return 153;
+    if (rec.faults.size() != 1 || rec.faults[0].model_kept || rec.faults[0].stopping) return 154;
+    return 0;
+}
+
 // ── 2. stop (the default): quits with 70, reported, no crash ────────────
 int stop_quits() {
     recorded rec;
@@ -292,7 +328,7 @@ int slow_fold_named() {
 }  // namespace
 
 int main() {
-    int (*const checks[])() = {skip_keeps_model, stop_quits, task_fault_reported,
+    int (*const checks[])() = {skip_keeps_model, carry_on_keeps_going, stop_quits, task_fault_reported,
                                task_fault_stops_by_default, subscribe_fault_keeps_subs,
                                view_fault_skips_and_stops,
                                shutdown_bounded, throwing_handler, slow_fold_reported, slow_fold_named};

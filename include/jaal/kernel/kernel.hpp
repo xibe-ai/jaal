@@ -616,11 +616,12 @@ private:
         // fault would lose it: that's `stop`, not `skip`. Say so instead of
         // quietly weakening the promise.
         if constexpr (!std::copy_constructible<model_type>) {
-            if (opt_.on_fault == fault_policy::skip)
+            if (opt_.on_fault == fault_policy::skip) {
                 report(fault{fault_site::update, nullptr,
                              "fault_policy::skip needs a copyable Model; using stop",
                              false, false});
-            opt_.on_fault = fault_policy::stop;
+                opt_.on_fault = fault_policy::stop;
+            }
         }
         try {
             interpret(std::move(init_cmd), host);
@@ -792,7 +793,7 @@ private:
 
     // Report a fault and apply the policy.
     void fault_raised(fault_site site, std::exception_ptr e, bool model_kept) {
-        const bool stop = opt_.on_fault == fault_policy::stop || !model_kept;
+        const bool stop = opt_.on_fault == fault_policy::stop || (!model_kept && opt_.on_fault != fault_policy::carry_on);
         fault f{site, e, fault::describe(e), model_kept, stop};
         ++faults_;
         report(f);

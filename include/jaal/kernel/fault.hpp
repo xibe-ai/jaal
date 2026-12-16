@@ -16,6 +16,14 @@
 //                           it, keep going with the last good model. For
 //                           long-running programs (servers, agents) that
 //                           would rather lose one message than stop.
+//                           The price: a copy of the model before EVERY
+//                           message, which a big model (an editor holding a
+//                           100k-line file: ~1-2 ms) can't afford.
+//   fault_policy::carry_on  report the fault, drop the message, keep going
+//                           with the model as update left it (possibly
+//                           half-changed), without that copy. For a UI
+//                           whose model is too big to copy per message and
+//                           would rather keep its window than be exact.
 //
 // Keeping the last good model needs a copy taken BEFORE update runs, and
 // that costs every message. It's only paid when it buys something:
@@ -37,7 +45,7 @@
 
 namespace jaal {
 
-enum class fault_policy : std::uint8_t { stop, skip };
+enum class fault_policy : std::uint8_t { stop, skip, carry_on };
 
 /// Where a fault happened.
 enum class fault_site : std::uint8_t {
