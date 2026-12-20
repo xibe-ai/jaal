@@ -39,4 +39,9 @@ platform/windows/display_clock.cpp: atomic os_thread
 # to the OS pool (QueueUserWorkItem). A shell's exit is waited on with
 # RegisterWaitForSingleObject, which signals the reactor. Both hand the
 # result back through jaal's own events; no app data crosses.
-platform/windows/pty.cpp: os_thread
+#
+# The pseudoconsole host path (OpenConsole.exe) is a process-wide setting:
+# written once at startup by set_pseudoconsole_host, read at each spawn. A
+# mutex around one wstring, never held across a call out, like the console
+# control handler's install/uninstall above.
+platform/windows/pty.cpp: os_thread mutex
