@@ -8,10 +8,14 @@
 //   3. the LAST change still reaches the screen: the final frame draws the
 //      final model, even though it came inside the pacing window
 //   4. the first frame is not held back
+//   5. a host's frame deadline is held to: a host that re-decides its
+//      deadline from every wake-up ("past it: the next one") still gets its
+//      present() once the deadline it gave has passed (frame_deadline)
 #include <jaal/jaal.hpp>
 
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -144,6 +148,92 @@ int owed_frame_is_drawn_without_another_event() {
     return 0;
 }
 
+/// Sits still: the model never changes until Stop at 150 ms.
+struct Still {
+    struct Model {};
+    struct Stop {};
+    using Msg = std::variant<Stop>;
+    using Cmd = jaal::Cmd<Msg>;
+    static Cmd init(Model&) { return Cmd::after(150ms, Stop{}); }
+    static Cmd update(Model&, Stop) { return Cmd::quit(0); }
+};
+
+/// The bug, as a host. 20 ms in, its presentation changes under the model (a
+/// hover highlight) and it owes a frame on a 5 ms grid -- but it re-decides
+/// the deadline from `now` every time it is asked: the next grid point
+/// strictly AFTER now. Asked from the wake-up for a deadline, a hair late,
+/// that is always the NEXT one, so owes_frame() is never true. mayag's Win32
+/// host did this (the late-latch point); its hover waited p50 450 ms.
+struct Redecider {
+    using clock = std::chrono::steady_clock;
+    clock::time_point start = clock::now();
+    std::optional<clock::time_point> drawn_at;   // when present() drew the change
+
+    [[nodiscard]] clock::time_point changes_at() const { return start + 20ms; }
+    [[nodiscard]] bool dirty(clock::time_point now) const { return now >= changes_at() && !drawn_at; }
+    [[nodiscard]] clock::time_point next_grid(clock::time_point now) const {
+        return start + ((now - start) / 5ms + 1) * 5ms;
+    }
+    [[nodiscard]] bool owes_frame() const {
+        const auto now = clock::now();
+        return dirty(now) && now >= next_grid(now);   // never: the bug
+    }
+    [[nodiscard]] std::optional<clock::time_point> present_due() const {
+        const auto now = clock::now();
+        if (!dirty(now)) return std::nullopt;   // the change isn't announced ahead (input)
+        return next_grid(now);                  // re-decided from now, every ask
+    }
+    /// A look at 20 ms (input arriving), then the frame's deadline -- the
+    /// pair a host had before present_due(), and all the old loop believed.
+    [[nodiscard]] std::optional<std::chrono::nanoseconds> wait_hint() const {
+        const auto now = clock::now();
+        if (now < changes_at()) return changes_at() - now;
+        if (dirty(now)) return next_grid(now) - now;
+        return std::nullopt;
+    }
+    template <class K>
+    void present(K&) {
+        if (dirty(clock::now())) drawn_at = clock::now();
+    }
+};
+
+int deadline_held_against_a_host_that_redecides() {
+    Redecider host;
+    if (jaal::run<Still>(host) != 0) return 401;
+    // Drawn at its first deadline, ~20-25 ms in: not at the quit (150 ms),
+    // which is the only other present() the loop would make.
+    if (!host.drawn_at) return 402;
+    const auto after = *host.drawn_at - host.start;
+    if (after > 80ms) {
+        std::fprintf(stderr, "  re-deciding host drawn %lld ms in\n",
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(after).count()));
+        return 403;
+    }
+    return 0;
+}
+
+/// frame_deadline's rules, on their own.
+int frame_deadline_rules() {
+    using tp = std::chrono::steady_clock::time_point;
+    const tp t0{};
+    jaal::frame_deadline<tp> d;
+    if (d.passed(t0 + 1h) || d.at()) return 501;         // nothing armed: nothing owed
+    d.arm(t0 + 10ms);
+    if (d.passed(t0 + 9ms)) return 502;                  // not yet
+    if (!d.passed(t0 + 10ms)) return 503;                // on the dot
+    d.arm(t0 + 25ms);                                    // re-asked: "later" -- not believed
+    if (!d.passed(t0 + 11ms) || *d.at() != t0 + 10ms) return 504;
+    d.arm(t0 + 4ms);                                     // sooner is
+    if (*d.at() != t0 + 4ms) return 505;
+    d.arm(std::nullopt);                                 // "nothing" doesn't disarm either
+    if (!d.at()) return 506;
+    d.presented();                                       // present() ran: asked afresh
+    if (d.at() || d.passed(t0 + 1h)) return 507;
+    d.arm(t0 + 30ms);
+    if (*d.at() != t0 + 30ms) return 508;
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -155,7 +245,8 @@ int main() {
         }
     });
     int (*const checks[])() = {unpaced_draws_every_change, paced_draws_few_and_the_last,
-                               owed_frame_is_drawn_without_another_event};
+                               owed_frame_is_drawn_without_another_event,
+                               deadline_held_against_a_host_that_redecides, frame_deadline_rules};
     for (auto f : checks)
         if (int r = f()) {
             std::fprintf(stderr, "pacing_test: check %d failed\n", r);

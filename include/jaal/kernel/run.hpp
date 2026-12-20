@@ -42,6 +42,13 @@
 //       bool owes_frame() const;
 //       std::optional<std::chrono::nanoseconds> wait_hint() const;  // any duration
 //
+//       // optional, for a host that paces its frames: when present() is
+//       // next owed, as an absolute time (now or earlier = owed now). The
+//       // loop sleeps until then and, once it has passed, calls present()
+//       // whatever owes_frame() says on waking (frame_deadline, below): a
+//       // deadline re-decided from a late wake-up can't lose a frame.
+//       std::optional<std::chrono::steady_clock::time_point> present_due() const;
+//
 //       // effects/sources beyond core: handle(E), start_source/stop_source
 //
 //       // teardown, before the kernel finishes (restore the terminal, ...)
@@ -182,8 +189,48 @@ bool host_owes_frame(const H& h) {
     else
         return false;
 }
+
+/// When the host next owes a present(): an ABSOLUTE time, so a wake-up a
+/// little late still finds it passed. Optional; nullopt = nothing scheduled.
+template <class H>
+auto host_present_due(const H& h) {
+    if constexpr (requires { h.present_due(); }) return h.present_due();
+    else return std::optional<platform::steady_clock::time_point>{};
+}
 }  // namespace detail::run
 using detail::run::host_owes_frame;
+using detail::run::host_present_due;
+
+/// A frame deadline, held to. A loop driving a host (run(), a foreign run
+/// loop, a test driver) asks when the host's next frame is due, sleeps until
+/// then, and wakes. The bug this type rules out is asking AGAIN on waking and
+/// believing the answer: a host that re-decides its deadline from the wake-up
+/// time ("past the latch point: the next refresh") says "not yet" to every
+/// wake, each a hair late, and its frame is never drawn. Found in mayag on
+/// Win32: a hover highlight (no model change) waited p50 450 ms, up to 1 s,
+/// for some unrelated message to draw it.
+///
+/// So: an armed deadline is owed once it has passed, whatever the host says
+/// after; and until present() runs it only moves EARLIER -- re-asking can't
+/// push a frame back. present() is the host's chance to book a later one (hold
+/// the draw for a vblank), and the loop re-arms from its answer.
+template <class TimePoint>
+class frame_deadline {
+  public:
+    /// Before sleeping: the host's answer to "when is the next frame due?".
+    void arm(std::optional<TimePoint> due) noexcept {
+        if (due && (!armed_ || *due < *armed_)) armed_ = due;
+    }
+    /// After waking: an armed deadline has come, so present() is owed.
+    [[nodiscard]] bool passed(TimePoint now) const noexcept { return armed_ && now >= *armed_; }
+    /// The armed deadline: a wake-up like a timer's.
+    [[nodiscard]] std::optional<TimePoint> at() const noexcept { return armed_; }
+    /// present() ran: the host had its chance, and is asked afresh.
+    void presented() noexcept { armed_.reset(); }
+
+  private:
+    std::optional<TimePoint> armed_;
+};
 
 // ── for hosts that drive the kernel themselves ──────────────────────────────
 //
@@ -345,6 +392,7 @@ JAAL_DECLARES_MEMBER(host_declares_present,    present);
 JAAL_DECLARES_MEMBER(host_declares_release,    release);
 JAAL_DECLARES_MEMBER(host_declares_wait_hint,  wait_hint);
 JAAL_DECLARES_MEMBER(host_declares_owes_frame, owes_frame);
+JAAL_DECLARES_MEMBER(host_declares_present_due, present_due);
 
 template <class H, class P, class K>
 consteval void check_hosts() {
@@ -399,6 +447,16 @@ consteval void check_hosts() {
             requires(const H& h) { { h.owes_frame() } -> std::convertible_to<bool>; },
             "jaal: H::owes_frame is declared but its signature doesn't match. "
             "Expected: bool owes_frame() const.");
+    }
+    if constexpr (host_declares_present_due<H>) {
+        static_assert(
+            requires(const H& h) {
+                { h.present_due() } -> std::same_as<std::optional<platform::steady_clock::time_point>>;
+            },
+            "jaal: H::present_due is declared but its signature doesn't match. "
+            "Expected: std::optional<std::chrono::steady_clock::time_point> present_due() const. "
+            "A wrong shape means the loop can't hold the host to its frame "
+            "deadlines, and a frame re-decided on a late wake-up is never drawn.");
     }
 }
 
@@ -459,7 +517,7 @@ int run(H& host, run_options opt, durable<P> d, prog::flags_t<P> flags) {
     // Host events arriving from on_ready() route immediately, one at a time.
     host_context<H> cx(
         *reactor,
-        [&](const host_event_t<H>& ev) -> std::size_t {
+        [&]([[maybe_unused]] const host_event_t<H>& ev) -> std::size_t {
             if constexpr (!std::same_as<host_event_t<H>, kernel::no_events>)
                 return k.route(detail::run::to_kernel_event<KE>(ev), fwd);
             else
@@ -476,6 +534,9 @@ int run(H& host, run_options opt, durable<P> d, prog::flags_t<P> flags) {
     // but came too soon is owed, and drawn when `next_present` arrives.
     std::optional<platform::steady_clock::time_point> next_present;
     bool frame_owed = false;
+    // The host's frame deadline, held to (frame_deadline): once one the loop
+    // slept for has passed, present() is owed whatever the host says now.
+    frame_deadline<platform::steady_clock::time_point> host_due;
 
     for (;;) {
         auto t = k.step(fwd);
@@ -486,14 +547,15 @@ int run(H& host, run_options opt, durable<P> d, prog::flags_t<P> flags) {
         // drawn anyway. Measured with maya's host: 1500 frames for 1500
         // ignored keys, 67 us of CPU per key against the old loop's 20.
         if constexpr (requires { host.present(k); }) {
-            if (t.model_changed || host_owes_frame(host)) frame_owed = true;
             const auto now = platform::steady_clock{}.now();
+            if (t.model_changed || host_owes_frame(host) || host_due.passed(now)) frame_owed = true;
             const bool paced = opt.min_present_interval.count() > 0;
             const bool due = !paced || !next_present || now >= *next_present;
             if (first_frame || t.quit() || (frame_owed && due)) {
                 first_frame = false;
                 frame_owed = false;
                 host.present(k);
+                host_due.presented();
                 if (paced) next_present = now + opt.min_present_interval;
             }
         }
@@ -511,6 +573,17 @@ int run(H& host, run_options opt, durable<P> d, prog::flags_t<P> flags) {
             const auto w = kernel::timeout_from<platform::steady_clock>(
                 platform::steady_clock{}.now(), *next_present);
             timeout = timeout ? std::min(*timeout, *w) : *w;
+        }
+        // The host's next frame, armed. Not while a frame is already owed and
+        // waiting out the pacing interval: that wake is `next_present`, and a
+        // passed deadline here would spin the loop until it came.
+        if constexpr (requires { host.present(k); }) {
+            host_due.arm(host_present_due(host));
+            if (const auto at = host_due.at(); at && !frame_owed) {
+                const auto w = kernel::timeout_from<platform::steady_clock>(
+                    platform::steady_clock{}.now(), *at);
+                timeout = timeout ? std::min(*timeout, *w) : *w;
+            }
         }
         // The host may owe work of its own that no handle will announce: a
         // renderer that coalesced a frame (the terminal was congested) and

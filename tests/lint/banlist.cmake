@@ -5,6 +5,8 @@
 # allowlist:
 #
 #   std::thread / std::jthread      use a task, isolated_task or scope
+#   CreateThread / pthread_create / the same, through the OS: a thread (or a
+#   QueueUserWorkItem / ...          pool callback) jaal does not own
 #   .detach()                        nothing in jaal's API detaches
 #   std::async                       use a task
 #   std::mutex / std::shared_mutex   use guarded<T>, or an owner + messages
@@ -41,6 +43,9 @@ endif()
 # Everything else — declarations, constructors, container element types,
 # emplace_back<std::jthread> — is a thread the file is managing.
 set(ban_thread      "std::j?thread([^_:]|$)")
+# The OS's own ways to run code on another thread: no lane, no Sink, no
+# lock order -- the same escape as std::thread, spelled in C.
+set(ban_os_thread   "(^|[^A-Za-z0-9_])(CreateThread|CreateRemoteThread|_beginthreadex?|pthread_create|QueueUserWorkItem|CreateThreadpool(Work|Timer|Wait|Io)|SubmitThreadpoolWork|TrySubmitThreadpoolCallback|RegisterWaitForSingleObject|CreateTimerQueueTimer|dispatch_(async|after|group_async|barrier_async|apply)[_f]*)[ \t]*[(]")
 set(ban_detach      "\\.detach\\(\\)")
 set(ban_async       "std::async[^_]")
 set(ban_mutex       "std::(shared_|recursive_|timed_)?mutex[^_]")
@@ -70,7 +75,7 @@ set(ban_volatile    "(^|[^A-Za-z0-9_])volatile[ \t]")
 # for a line regex to be exact. ThreadSanitizer finds the ones threads
 # actually share (the `tsan` preset / CI job); a reviewed list lives in
 # docs/concurrency.md §7.
-set(ban_names thread detach async mutex atomic thread_local const_cast sink_access loop_key cap_mint
+set(ban_names thread os_thread detach async mutex atomic thread_local const_cast sink_access loop_key cap_mint
               call_once future atomic_wait loop_arm condvar semaphore latch volatile)
 
 # Parse the allowlist.

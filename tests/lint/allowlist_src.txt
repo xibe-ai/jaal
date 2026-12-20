@@ -21,11 +21,22 @@ platform/windows/console_signals.cpp: mutex atomic
 # first live reactor and lowered by the last. It's an OS-resource refcount
 # across reactor lifetimes, not app data, so an atomic is the right tool
 # rather than a message loop.
-platform/windows/wait_reactor.cpp: atomic
+#
+# An anonymous pipe cannot be waited on, so each watched one gets a reader
+# (CreateThread) blocked in ReadFile that signals an event the reactor waits
+# on; stopped and joined when the watch goes. The reactor IS the primitive.
+platform/windows/wait_reactor.cpp: atomic os_thread
 
 # The display clock's compositor waiter: one OS thread (CreateThread) blocked
 # in the DWM/D3DKMT vblank wait, publishing the latest frame time, the
 # smoothed period and a frame counter for the owner to read. It never touches
 # the owner's data or takes a lock; three single-word atomics are the whole
 # interface, the same shape as the console control handler above.
-platform/windows/display_clock.cpp: atomic
+platform/windows/display_clock.cpp: atomic os_thread
+
+# Before Windows 11 24H2, ClosePseudoConsole waits for its output to be
+# drained -- by the very loop that would be calling it -- so the close goes
+# to the OS pool (QueueUserWorkItem). A shell's exit is waited on with
+# RegisterWaitForSingleObject, which signals the reactor. Both hand the
+# result back through jaal's own events; no app data crosses.
+platform/windows/pty.cpp: os_thread
