@@ -29,9 +29,21 @@
 //
 // A host drops its registrations on output()/input() BEFORE the pty: the
 // reactor's reader thread is parked in a read on the output pipe.
+//
+// The pseudoconsole host. By default kernel32's (CreatePseudoConsole: the
+// inbox conhost). That host keeps much of what a program says to its
+// terminal for itself: colour queries (OSC 10/11/4) are swallowed, DA1 is
+// answered by conhost, and a resize repaints the viewport reflowed by its
+// own rules. Windows Terminal and WezTerm ship Microsoft's current host
+// instead (OpenConsole.exe from Microsoft.Windows.Console.ConPTY, MIT),
+// which passes them through. An app that carries one names it here, once,
+// before its first spawn; jaal then launches it itself (winconpty's ABI:
+// the HPCON is {signal, reference, process}), so no conpty.dll is needed.
+// Empty, missing, or JAAL_CONPTY=inbox in the environment: the inbox host.
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 #include "../../core/error.hpp"
 #include "../../core/sendable.hpp"
@@ -39,6 +51,12 @@
 #include "../pty.hpp"
 
 namespace jaal::platform {
+
+/// OpenConsole.exe to host every pseudoconsole spawned after this (UTF-8
+/// path; empty: the inbox host). Call before the first spawn.
+void set_pseudoconsole_host(std::string open_console_exe);
+/// Which host the next spawn uses: "bundled" (the one named above) or "inbox".
+[[nodiscard]] const char* pseudoconsole_host_kind() noexcept;
 
 class windows_pty {
   public:

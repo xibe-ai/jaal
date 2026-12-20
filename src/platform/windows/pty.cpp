@@ -11,11 +11,14 @@
 #  define NOMINMAX
 #endif
 #include <windows.h>
+#include <winternl.h>   // NtOpenFile's types: ConDrv, for our own pseudoconsole host
 #include <tlhelp32.h>   // the process tree: who is in front
 
 #include <algorithm>
+#include <cstdio>
 #include <cwchar>
 #include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -135,7 +138,168 @@ std::uint64_t created_at(DWORD pid) {
     return t;
 }
 
+// ── our own pseudoconsole host (winconpty, upstream src/winconpty) ──────────
+// kernel32's CreatePseudoConsole always starts the inbox conhost. To use a
+// newer OpenConsole.exe we do what conpty.dll does: open a ConDrv server, a
+// \Reference on it, a signal pipe, and start the host headless on them. The
+// HPCON is this struct; kernelbase reads it when a child is attached with
+// PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, so its layout is fixed.
+struct own_pc {
+    HANDLE signal;      // our end of the signal pipe (resize packets; closing it ends the host)
+    HANDLE reference;   // \Reference on the ConDrv server: keeps the host alive
+    HANDLE host;        // the host process
+};
+
+#ifndef OBJ_INHERIT
+#  define OBJ_INHERIT 0x00000002L
+#endif
+#ifndef OBJ_CASE_INSENSITIVE
+#  define OBJ_CASE_INSENSITIVE 0x00000040L
+#endif
+constexpr ULONG kSyncIoNonAlert = 0x00000020;   // FILE_SYNCHRONOUS_IO_NONALERT
+
+FARPROC ntdll(const char* fn) { return ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), fn); }
+
+/// NtOpenFile on a ConDrv object (server/DeviceHandle.cpp upstream).
+HANDLE condrv(const wchar_t* name, ACCESS_MASK access, HANDLE parent, bool inherit, ULONG options) {
+    using open_fn = LONG(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, ULONG, ULONG);
+    static const auto open = reinterpret_cast<open_fn>(reinterpret_cast<void (*)()>(ntdll("NtOpenFile")));
+    if (!open) return nullptr;
+    std::wstring buf{name};   // UNICODE_STRING wants a mutable buffer
+    UNICODE_STRING n{};
+    n.Buffer = buf.data();
+    n.Length = static_cast<USHORT>(buf.size() * sizeof(wchar_t));
+    n.MaximumLength = static_cast<USHORT>(n.Length + sizeof(wchar_t));
+    OBJECT_ATTRIBUTES oa{};
+    oa.Length = sizeof oa;
+    oa.RootDirectory = parent;
+    oa.ObjectName = &n;
+    oa.Attributes = OBJ_CASE_INSENSITIVE | (inherit ? OBJ_INHERIT : 0);
+    IO_STATUS_BLOCK io{};
+    HANDLE h = nullptr;
+    const LONG st = open(&h, access, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, options);
+    return st >= 0 ? h : nullptr;
+}
+
+/// ConDrv may not be loaded yet on a machine that never opened a console.
+void load_condrv() {
+    using set_fn = LONG(NTAPI*)(ULONG, PVOID, ULONG);
+    if (const auto set = reinterpret_cast<set_fn>(reinterpret_cast<void (*)()>(ntdll("NtSetSystemInformation")))) {
+        ULONG loaded = 1;   // SYSTEM_CONSOLE_INFORMATION{ .DriverLoaded = 1 }
+        (void)set(132 /* SystemConsoleInformation */, &loaded, sizeof loaded);
+    }
+}
+
+std::mutex g_host_mu;
+std::wstring g_host;   // OpenConsole.exe; empty: the inbox host
+
+/// The host for the next spawn: OpenConsole's path, or empty for the inbox.
+std::wstring chosen_host() {
+    if (env_var(L"JAAL_CONPTY") == "inbox") return {};
+    std::lock_guard lk{g_host_mu};
+    if (g_host.empty() || ::GetFileAttributesW(g_host.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
+    return g_host;
+}
+
+HRESULT own_create(const std::wstring& exe, COORD size, HANDLE in, HANDLE out, HPCON* pc) {
+    *pc = nullptr;
+    if (size.X <= 0 || size.Y <= 0) return E_INVALIDARG;
+    HANDLE server = condrv(L"\\Device\\ConDrv\\Server", GENERIC_ALL, nullptr, true, 0);
+    if (!server) {
+        load_condrv();
+        server = condrv(L"\\Device\\ConDrv\\Server", GENERIC_ALL, nullptr, true, 0);
+    }
+    if (!server) return E_FAIL;
+    HANDLE ref = condrv(L"\\Reference", GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, server, false, kSyncIoNonAlert);
+    HANDLE sig_host = nullptr, sig_ours = nullptr, hin = nullptr, hout = nullptr;
+    const HANDLE self = ::GetCurrentProcess();
+    PROCESS_INFORMATION pi{};
+    bool ok = ref && ::CreatePipe(&sig_host, &sig_ours, nullptr, 0)
+              && ::SetHandleInformation(sig_host, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+              && ::DuplicateHandle(self, in, self, &hin, 0, TRUE, DUPLICATE_SAME_ACCESS)
+              && ::DuplicateHandle(self, out, self, &hout, 0, TRUE, DUPLICATE_SAME_ACCESS);
+    DWORD err = ok ? 0 : ::GetLastError();
+    if (ok) {
+        // Widths measured per codepoint (wcswidth), as terminal emulators
+        // do, so both sides wrap a line at the same column.
+        std::wstring cmd(exe.size() + 200, L'\0');
+        const int n = std::swprintf(cmd.data(), cmd.size(),
+                                    L"\"%ls\" --headless --textMeasurement wcswidth --width %d --height %d --signal 0x%llx --server 0x%llx",
+                                    exe.c_str(), size.X, size.Y,
+                                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(sig_host)),
+                                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(server)));
+        cmd.resize(n > 0 ? static_cast<std::size_t>(n) : 0);
+        cmd.push_back(L'\0');
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb = sizeof si;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = hin;
+        si.StartupInfo.hStdOutput = hout;
+        si.StartupInfo.hStdError = hout;
+        // Only these four reach the host -- not whatever another spawn has
+        // made inheritable at this very moment.
+        HANDLE inherit[4] = {server, hin, hout, sig_host};
+        SIZE_T attr_size = 0;
+        ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+        std::vector<char> attrs(attr_size);
+        si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrs.data());
+        ok = ::InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attr_size) != FALSE;
+        if (ok) {
+            ok = ::UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                             sizeof inherit, nullptr, nullptr)
+                 && ::CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                                     nullptr, nullptr, &si.StartupInfo, &pi);
+            if (!ok) err = ::GetLastError();
+            ::DeleteProcThreadAttributeList(si.lpAttributeList);
+        } else {
+            err = ::GetLastError();
+        }
+    }
+    for (HANDLE h : {server, sig_host, hin, hout, pi.hThread})
+        if (h) ::CloseHandle(h);
+    if (!ok) {
+        for (HANDLE h : {ref, sig_ours})
+            if (h) ::CloseHandle(h);
+        return HRESULT_FROM_WIN32(err ? err : ERROR_GEN_FAILURE);
+    }
+    *pc = reinterpret_cast<HPCON>(new own_pc{sig_ours, ref, pi.hProcess});
+    return S_OK;
+}
+
+/// ConptyReleasePseudoConsole: drop the reference, so the host exits by
+/// itself once its last client has gone (and the output pipe breaks).
+void own_release(HPCON pc) noexcept {
+    auto* p = reinterpret_cast<own_pc*>(pc);
+    if (p && p->reference) {
+        ::CloseHandle(p->reference);
+        p->reference = nullptr;
+    }
+}
+
+/// Closing the signal pipe and the reference is the host's cue to exit
+/// (its clients get CTRL_CLOSE_EVENT). Never blocks.
+void own_close(HPCON pc) noexcept {
+    auto* p = reinterpret_cast<own_pc*>(pc);
+    if (!p) return;
+    for (HANDLE h : {p->signal, p->reference, p->host})
+        if (h && h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+    delete p;
+}
+
 }  // namespace
+
+void set_pseudoconsole_host(std::string open_console_exe) {
+    std::lock_guard lk{g_host_mu};
+    g_host = widen(open_console_exe);
+}
+
+const char* pseudoconsole_host_kind() noexcept {
+    try {
+        return chosen_host().empty() ? "inbox" : "bundled";
+    } catch (...) {
+        return "inbox";
+    }
+}
 
 // ── the shell, and what a process is called ─────────────────────────────
 
@@ -209,6 +373,7 @@ std::string process_cwd(std::uint64_t id) {
 
 struct windows_pty::impl {
     HPCON  pc      = nullptr;   // taken (InterlockedExchangePointer) by whoever closes it
+    bool   own     = false;     // pc is our own host's (own_pc), not kernel32's
     HANDLE in_w    = nullptr;   // we write: the child's keys
     HANDLE out_r   = nullptr;   // we read: what it printed
     HANDLE process = nullptr;
@@ -220,7 +385,13 @@ struct windows_pty::impl {
     }
 
     static void CALLBACK shell_ended(void* self, BOOLEAN) {
-        close_pc(static_cast<impl*>(self)->take_pc());
+        static_cast<impl*>(self)->close();
+    }
+
+    void close() noexcept {
+        const HPCON p = take_pc();
+        if (own) own_close(p);
+        else close_pc(p);
     }
 
     ~impl() {
@@ -230,7 +401,7 @@ struct windows_pty::impl {
         if (out_r) ::CloseHandle(out_r);
         out_r = nullptr;
         if (exit_wait) ::UnregisterWaitEx(exit_wait, INVALID_HANDLE_VALUE);
-        close_pc(take_pc());
+        close();
         if (in_w) ::CloseHandle(in_w);
         if (process) ::CloseHandle(process);
     }
@@ -258,7 +429,13 @@ result<windows_pty> windows_pty::spawn(const pty_spec& spec) {
     ::SetNamedPipeHandleState(s.in_w, &nowait, nullptr, nullptr);
 
     const COORD size{static_cast<SHORT>(spec.cols > 0 ? spec.cols : 80), static_cast<SHORT>(spec.rows > 0 ? spec.rows : 24)};
-    const HRESULT hr = ::CreatePseudoConsole(size, in_r, out_w, 0, &s.pc);
+    // Our own host when the app named one; if it won't start, the inbox.
+    HRESULT hr = E_FAIL;
+    if (const std::wstring host = chosen_host(); !host.empty()) {
+        hr = own_create(host, size, in_r, out_w, &s.pc);
+        s.own = SUCCEEDED(hr);
+    }
+    if (!s.own) hr = ::CreatePseudoConsole(size, in_r, out_w, 0, &s.pc);
     // The pseudoconsole duplicated both ends; ours must go, or its exit
     // would never break the output pipe.
     ::CloseHandle(in_r);
@@ -312,7 +489,9 @@ result<windows_pty> windows_pty::spawn(const pty_spec& spec) {
     s.pid = pi.dwProcessId;
 
     // ── the end of the pty is the end of its output ──────────────────────
-    if (const auto rel = release_pseudoconsole()) {
+    if (s.own) {
+        own_release(s.pc);   // our host exits on its own once its last client goes
+    } else if (const auto rel = release_pseudoconsole()) {
         (void)rel(s.pc);   // it exits on its own once its last client goes
     } else if (!::RegisterWaitForSingleObject(&s.exit_wait, s.process, &impl::shell_ended, &s, INFINITE,
                                               WT_EXECUTEONLYONCE)) {
@@ -359,13 +538,21 @@ result<void> windows_pty::resize(int cols, int rows) {
     const HPCON pc = p_ ? p_->pc : nullptr;
     if (!pc) return {};   // hung up: nobody to tell
     const COORD c{static_cast<SHORT>(std::clamp(cols, 1, 32767)), static_cast<SHORT>(std::clamp(rows, 1, 32767))};
+    if (p_->own) {
+        const unsigned short packet[3] = {8 /* PTY_SIGNAL_RESIZE_WINDOW */, static_cast<unsigned short>(c.X),
+                                          static_cast<unsigned short>(c.Y)};
+        DWORD wrote = 0;
+        if (!::WriteFile(reinterpret_cast<own_pc*>(pc)->signal, packet, sizeof packet, &wrote, nullptr))
+            return std::unexpected(win_error("WriteFile(pseudoconsole signal)"));
+        return {};
+    }
     const HRESULT hr = ::ResizePseudoConsole(pc, c);
     if (FAILED(hr)) return std::unexpected(win_error("ResizePseudoConsole", static_cast<DWORD>(hr)));
     return {};
 }
 
 void windows_pty::hangup() noexcept {
-    if (p_) close_pc(p_->take_pc());
+    if (p_) p_->close();
 }
 
 std::uint64_t windows_pty::id() const noexcept { return p_ ? p_->pid : 0; }

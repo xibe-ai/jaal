@@ -376,4 +376,6 @@ std::vector<std::string> utf8_args(int argc, char** argv) {
     return out;
 }
 
+void utf8_console() noexcept {}
+
 }  // namespace jaal::platform

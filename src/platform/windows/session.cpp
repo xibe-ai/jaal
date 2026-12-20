@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <map>
 #include <string>
@@ -518,6 +519,21 @@ std::vector<std::string> utf8_args(int argc, char** argv) {
     }
     if (w) ::LocalFree(w);
     return out;
+}
+
+namespace {
+UINT g_out_cp = 0;  // the console's code page before utf8_console(): put back at exit
+}
+
+void utf8_console() noexcept {
+    if (g_out_cp != 0) return;
+    const UINT cp = ::GetConsoleOutputCP();
+    if (cp == 0 || cp == CP_UTF8) return;  // (no console, or UTF-8 already)
+    if (!::SetConsoleOutputCP(CP_UTF8)) return;
+    g_out_cp = cp;
+    std::atexit([] {
+        if (g_out_cp != 0) ::SetConsoleOutputCP(g_out_cp);
+    });
 }
 
 result<void> exec_replace(const std::vector<std::string>& argv) {

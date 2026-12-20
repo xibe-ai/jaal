@@ -141,4 +141,11 @@ void set_env(const std::string& name, const std::string& value) noexcept;
 /// hold most names).
 [[nodiscard]] std::vector<std::string> utf8_args(int argc, char** argv);
 
+/// What this program prints to its console is UTF-8 (a no-op on POSIX). On
+/// Windows the console's output code page is set to UTF-8 for as long as the
+/// process lives and put back as it was at exit, so a message printed after
+/// a full-screen session ("·", "⌃B") never reaches the shell as mojibake --
+/// and the shell after it keeps the code page it had.
+void utf8_console() noexcept;
+
 }  // namespace jaal::platform
