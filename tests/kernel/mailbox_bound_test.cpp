@@ -88,6 +88,29 @@ int close_releases_blocked_sender() {
     return 0;
 }
 
+int retire_releases_blocked_sender() {
+    // A stream stopped while its thread waits for room in a full mailbox: it
+    // is released with false when its origin retires, not at the next drain
+    // (a loop that is busy, or done draining, would hold its worker).
+    k::inbox<M> in({}, opts(1, k::overflow::block));
+    const auto origin = in.open_origin();
+    auto tagged = in.sink_from(origin);
+    std::atomic<int> result{-1};
+    std::jthread t([&] {
+        tagged.sink.send(M{0});                     // fills it
+        result = tagged.sink.send(M{1}) ? 1 : 0;    // blocks
+    });
+    while (in.stats().blocked == 0) std::this_thread::yield();
+    if (result != -1) return 451;                   // still blocked
+    in.retire(origin);                              // no drain follows
+    t.join();
+    if (result != 0) return 452;                    // released with false
+    std::vector<M> got;
+    in.drain(got);
+    if (!got.empty() || in.stats().retired != 1) return 453;   // what it queued is dropped
+    return 0;
+}
+
 int loop_thread_never_blocks() {
     // Posting to your own full mailbox from the loop thread would wait for
     // a drain only the loop can do. It must refuse instead of hanging.
@@ -149,7 +172,7 @@ int main() {
         }
     });
     int (*const checks[])() = {drop_newest, drop_oldest, block_backpressure,
-                               close_releases_blocked_sender, loop_thread_never_blocks,
+                               close_releases_blocked_sender, retire_releases_blocked_sender, loop_thread_never_blocks,
                                unbounded_is_default};
     for (auto f : checks)
         if (int r = f()) {

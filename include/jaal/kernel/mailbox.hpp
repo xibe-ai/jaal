@@ -149,7 +149,7 @@ public:
                         return false;
                     }
                     ++stats_.blocked;
-                    room_.wait(lk, [&] { return closed_ || !full(); });
+                    room_.wait(lk, [&] { return closed_ || !full() || (from != 0 && is_retired(from)); });
                     if (closed_) return false;   // released by shutdown
                     // It may have been retired while we waited.
                     if (from != 0 && is_retired(from)) return false;
