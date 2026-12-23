@@ -4,7 +4,9 @@
 #include <jaal/core/sub.hpp>
 #include <jaal/kernel/reconcile.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <variant>
@@ -118,6 +120,70 @@ int main() {
             ok9 = x.msg.v == 2 && fx::every::key(x).interval_ms == 250;
     });
     if (!ok9) return 15;
+
+    // The in-order fast path and the general one give the same plan: random
+    // subscription lists (repeats, reorders, inserts, duplicates, growth past
+    // the index threshold), against the plan worked out by hand.
+    {
+        running_sources<Msg, R> fast;
+        std::vector<K> was;
+        std::uint64_t seed = 0x9E3779B97F4A7C15ull;
+        const auto rnd = [&](std::uint64_t n) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed % n; };
+        struct Leaf { bool timer; int id; };
+        std::vector<Leaf> list;
+        for (int round = 0; round < 20000; ++round) {
+            // mostly the same list again; else edit it somewhere
+            switch (rnd(8)) {
+                case 0: list.insert(list.begin() + static_cast<std::ptrdiff_t>(rnd(list.size() + 1)), {rnd(2) == 0, static_cast<int>(rnd(6))}); break;
+                case 1: if (!list.empty()) list.erase(list.begin() + static_cast<std::ptrdiff_t>(rnd(list.size()))); break;
+                case 2: if (list.size() > 1) std::swap(list[rnd(list.size())], list[rnd(list.size())]); break;
+                case 3: if (rnd(40) == 0) { list.clear(); for (int i = 0; i < 40; ++i) list.push_back({rnd(3) != 0, static_cast<int>(rnd(30))}); } break;
+                default: break;
+            }
+            std::vector<S> subs;
+            std::vector<K> want;
+            std::vector<int> value;
+            std::size_t dups = 0;
+            int n = round * 100;
+            for (const Leaf& l : list) {
+                ++n;
+                K k = wk{};
+                if (l.timer) {
+                    subs.push_back(S::every(std::chrono::milliseconds(1000 + l.id), Msg{n}));
+                    std::uint32_t ord = 0;
+                    for (const K& w : want) if (const auto* t = std::get_if<ek>(&w)) ord += t->key.interval_ms == 1000 + l.id;
+                    k = ek{{1000 + l.id, ord}};
+                } else {
+                    subs.push_back(S(watch::type<Msg>{"/" + std::to_string(l.id), Msg{n}}));
+                    k = wk{{"/" + std::to_string(l.id)}};
+                    if (std::find(want.begin(), want.end(), k) != want.end()) { ++dups; continue; }
+                }
+                want.push_back(k);
+                value.push_back(n);
+            }
+            const auto& p = fast.reconcile(S::batch(std::move(subs)));
+            const auto value_of = [](const auto& payload) { return std::visit([](const auto& x) { return x.msg.v; }, payload); };
+            std::size_t kept = 0, started = 0, gone = 0;
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                const bool ran = std::find(was.begin(), was.end(), want[i]) != was.end();
+                if (ran) {
+                    if (kept >= p.keep.size() || !(p.keep[kept].k == want[i]) || value_of(p.keep[kept].p) != value[i]) return 40;
+                    ++kept;
+                } else {
+                    if (started >= p.start.size() || !(p.start[started].k == want[i]) || value_of(p.start[started].p) != value[i]) return 41;
+                    ++started;
+                }
+            }
+            for (const K& w : was)
+                if (std::find(want.begin(), want.end(), w) == want.end()) {
+                    if (gone >= p.stop.size() || !(p.stop[gone].k == w)) return 42;
+                    ++gone;
+                }
+            if (kept != p.keep.size() || started != p.start.size() || gone != p.stop.size() || dups != p.duplicates.size()) return 43;
+            if (fast.size() != want.size()) return 44;
+            was = want;
+        }
+    }
 
     return 0;
 }

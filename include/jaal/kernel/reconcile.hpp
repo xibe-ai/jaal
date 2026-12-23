@@ -81,7 +81,11 @@ public:
     using payload  = typename detail::rec::payload_variant<Msg, Ds...>::type;
 
     struct started { key k; payload p; };
-    struct updated { key k; payload p; };     // kept, payload replaced
+    /// A kept source: views into the running set, good until the next
+    /// reconcile() (a payload holds a Msg, and copying every one of them on
+    /// every message, only to assign it, was half the cost of a diff that
+    /// found nothing).
+    struct updated { const key& k; const payload& p; };     // kept, payload replaced
     struct stopped { key k; };
     struct duplicate { key k; };
 
@@ -111,33 +115,55 @@ public:
     /// flat vectors get a hash index beside them, built once per call and
     /// reused; lookups become O(1) and the whole diff O(n). Below it,
     /// nothing changes and nothing is allocated.
+    ///
+    /// And nearly every call finds the set it left: subscribe() runs after
+    /// every message, and lists the same sources in the same order. So the
+    /// next leaf is first compared with the running source in its place.
+    /// While they agree nothing is looked up at all -- running keys are
+    /// unique, so an equal prefix has no duplicates, and a numbered source
+    /// has the ordinal it had. The first difference drops to the general
+    /// path, picking up from the prefix.
     const plan& reconcile(const basic_sub<Msg, row_type>& next) {
         want_.clear();
         ordinals_.clear();
         plan_.clear();
         indexed_     = false;                // want_ is empty: nothing to index yet
         ord_indexed_ = false;
+        in_order_    = true;
 
         next.for_each([&]<class X>(const X& x) {
             (take_leaf<Ds>(x), ...);
         });
+
+        if (in_order_) {                     // the running set, or its beginning
+            for (std::size_t i = want_.size(); i < running_.size(); ++i) plan_.stop.push_back({running_[i].k});
+            running_.swap(want_);
+            for (const auto& r : running_) plan_.keep.push_back({r.k, r.p});
+            return plan_;
+        }
 
         // The running set is indexed once, for the two loops below, when
         // either side is big enough for it to pay.
         const bool big = want_.size() > index_threshold || running_.size() > index_threshold;
         if (big) {
             index(running_ix_, running_);
+            // take_leaf built want_'s index only if want_ itself grew past the
+            // threshold. When it is running_ that is big, want_ix_ is an
+            // earlier call's (or was never built): probing it stopped the
+            // wrong sources and kept dead ones.
+            if (!indexed_) index(want_ix_, want_);
         }
 
-        for (auto& w : want_) {
+        // (`keep` refers into want_, whose storage becomes running_'s below.)
+        for (const auto& w : want_) {
             const bool running = big ? probe(running_ix_, running_, w.k) != nullptr
                                      : find(running_, w.k) != nullptr;
             if (running) plan_.keep.push_back({w.k, w.p});
             else         plan_.start.push_back({w.k, w.p});
         }
         if (big) {
-            // want_ is already indexed (take_leaf built it), so this is O(1)
-            // per running source instead of a scan of want_.
+            // want_ is indexed (above, or as take_leaf filled it), so this is
+            // O(1) per running source instead of a scan of want_.
             for (auto& r : running_)
                 if (!probe(want_ix_, want_, r.k)) plan_.stop.push_back({r.k});
         } else {
@@ -285,6 +311,18 @@ private:
         if constexpr (std::same_as<X, payload_t<D, Msg>>) {
             if constexpr (SourceDescriptor<D>) {
                 auto k = D::key(x);
+                if (in_order_) {
+                    const std::size_t i = want_.size();
+                    if (i < running_.size())
+                        if (const auto* was = std::get_if<tagged_key<D>>(&running_[i].k)) {
+                            if constexpr (detail::rec::numbered_source<D>) k.ordinal = was->key.ordinal;
+                            if (k == was->key) {
+                                want_.push_back({key{tagged_key<D>{std::move(k)}}, payload{x}});
+                                return;
+                            }
+                        }
+                    leave_order();
+                }
                 if constexpr (detail::rec::numbered_source<D>) {
                     auto base    = k;
                     base.ordinal = 0;
@@ -294,6 +332,24 @@ private:
                 if (want_has(tk)) plan_.duplicates.push_back({tk});
                 else              want_add(std::move(tk), payload{x});
             }
+        }
+    }
+
+    /// This leaf is not the running source in its place: from here on, the
+    /// general path. It counts ordinals as it goes, so count the prefix's.
+    void leave_order() {
+        in_order_ = false;
+        for (const auto& w : want_) (count_ordinal<Ds>(w.k), ...);
+    }
+    template <class D>
+    void count_ordinal([[maybe_unused]] const key& k) {
+        if constexpr (SourceDescriptor<D>) {
+            if constexpr (detail::rec::numbered_source<D>)
+                if (const auto* t = std::get_if<tagged_key<D>>(&k)) {
+                    auto base    = t->key;
+                    base.ordinal = 0;
+                    (void)next_ordinal(key{tagged_key<D>{base}});
+                }
         }
     }
 
@@ -367,6 +423,7 @@ private:
     std::vector<std::uint32_t>                  ord_ix_;
     bool                                        indexed_ = false;
     bool                                        ord_indexed_ = false;
+    bool                                        in_order_    = false;   // want_ is a prefix of running_, so far
 };
 
 }  // namespace jaal
