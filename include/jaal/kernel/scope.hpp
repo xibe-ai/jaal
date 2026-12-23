@@ -451,6 +451,17 @@ auto scope(const unlocked& cap, B&& block) {
     return scope(cap, std::stop_token{}, std::forward<B>(block));
 }
 
+/// scope() for code with no capability to hand (a plain function that needs a
+/// helper for one call): checked at run time instead, so opening one under a
+/// lock aborts at once rather than deadlocking some day.
+template <class B>
+    requires std::invocable<B&, nursery&>
+auto scope(B&& block) {
+    detail::cap::require_unlocked("scope");
+    const unlocked u = cap_access::fresh_thread();   // proven just above
+    return scope(u, std::stop_token{}, std::forward<B>(block));
+}
+
 /// Run body(i) for every i in [0, n) across `width` threads (the caller is
 /// one of them) and return when all have finished. The first exception is
 /// rethrown after every share has stopped.

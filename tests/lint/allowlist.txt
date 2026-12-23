@@ -7,6 +7,11 @@
 core/sink.hpp: sink_access
 # sync.hpp names std::atomic only to recognise it as a Sync field.
 core/sync.hpp: atomic
+# flag, id_source and shm ARE the safe spellings of these atomics and fences.
+core/flag.hpp: atomic
+# acquire_within polls a lock another PROCESS holds, which can't wake us; it
+# is legal under a lock of ours (bounded by `limit`), so not a pause_for.
+platform/file_lock.hpp: sleep
 # Task map builds a forwarding sink for the mapped task.
 # `cap_mint`: a task body that takes `const unlocked&` gets a fresh one.
 core/fx.hpp: sink_access cap_mint

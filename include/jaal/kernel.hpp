@@ -8,6 +8,7 @@
 //   scope / nursery          structured background work tied to a lifetime
 //   pool                     worker threads for tasks, bounded shutdown
 //   delay_for(st, d)         a wait cancellation can cut short
+//   pause_for(d)             a plain pause; aborts under a lock
 //   stop_group               cancel + wait for work on threads you don't own
 //   strays()                 threads a bounded shutdown gave up on, still running
 //   worker_group             an object's background jobs; stop() is a barrier

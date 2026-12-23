@@ -27,6 +27,7 @@
 #include "core/error.hpp"
 #include "core/frozen.hpp"
 #include "core/fx.hpp"
+#include "core/flag.hpp"
 #include "core/join_free.hpp"
 #include "core/program.hpp"
 #include "core/report.hpp"

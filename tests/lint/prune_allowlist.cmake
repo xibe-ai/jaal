@@ -34,17 +34,8 @@ if(NOT IS_DIRECTORY "${ROOT}")
     message(FATAL_ERROR "ROOT is not a directory: ${ROOT}")
 endif()
 
-# Verbatim from jaal's banlist.cmake — keep in sync if that file changes.
-set(ban_thread       "std::j?thread([^_:]|$)")
-set(ban_detach       "\\.detach\\(\\)")
-set(ban_async        "std::async[^_]")
-set(ban_mutex        "std::(shared_|recursive_|timed_)?mutex[^_]")
-set(ban_atomic       "std::atomic[^_]")
-set(ban_thread_local "thread_local")
-set(ban_const_cast   "const_cast")
-set(ban_sink_access  "sink_access")
-set(ban_loop_key     "loop_key")
-set(ban_cap_mint     "cap_access::|thread_root[(]")
+# name → regex, and ban_names: the banlist's own.
+include(${CMAKE_CURRENT_LIST_DIR}/bans.cmake)
 
 file(STRINGS ${ALLOW} allow_lines)
 set(dead "")
@@ -89,6 +80,10 @@ foreach(line IN LISTS allow_lines)
     find_program(GREP_EXE grep REQUIRED)
     set(unused "")
     foreach(name IN LISTS names)
+        if(NOT DEFINED ban_${name})   # a typo grants nothing, and an empty regex matches every line
+            list(APPEND unused "${name}")
+            continue()
+        endif()
         execute_process(
             COMMAND ${GREP_EXE} -E "${ban_${name}}" "${ROOT}/${f}"
             OUTPUT_VARIABLE hits

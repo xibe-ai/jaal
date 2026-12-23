@@ -89,6 +89,15 @@ template <class Rep, class Period>
     return delay_detail::timed_wait(std::move(st), d);
 }
 
+/// Block for `d`, for code with no capability and no stop token to hand: a
+/// poll of something that can't wake us (another process, a child's exit).
+/// Aborts if this thread holds a lock. Prefer delay_for: it can be stopped.
+template <class Rep, class Period>
+inline void pause_for(std::chrono::duration<Rep, Period> d) {
+    jaal::detail::cap::require_unlocked("pause_for");
+    (void)delay_detail::timed_wait(std::stop_token{}, d);
+}
+
 /// Longest pause backoff_for will take.
 inline constexpr std::chrono::milliseconds kMaxBackoff{2000};
 
