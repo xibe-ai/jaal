@@ -7,6 +7,14 @@ project(jaal
 
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
 
+# jaal has no C++ modules. CMake scans every source of a C++20 target for
+# them all the same: a clang-scan-deps run per file and a dyndep edge per
+# target, for nothing -- and ninja 1.13's dyndep refresh aborts outright
+# on an interrupted build's leftovers ("Assertion edge &&
+# !edge->outputs_ready()"). Set before any target; a parent project's own
+# choice for its targets is untouched (this is directory-scoped).
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
 # ── options ──────────────────────────────────────────────────────────────
 option(JAAL_BUILD_TESTS    "Build jaal's tests"                        ${PROJECT_IS_TOP_LEVEL})
 option(JAAL_BUILD_EXAMPLES "Build the examples"                        OFF)
