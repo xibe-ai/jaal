@@ -55,8 +55,12 @@ static int run(const jaal::unlocked& cap) {
         auto f = flags_t::make();
         jaal::kernel::worker_group g;
         g.post([](const jaal::unlocked& job_cap, std::stop_token st, flags_t job) {
+            job->started = true;
             if (jaal::kernel::delay_for(job_cap, st, 30s)) job->finished = true;
         }, f);
+        // (running, not queued: stop() drops a job no worker has taken yet,
+        // and on a loaded machine that was this one -- one run in twenty)
+        while (!f->started) std::this_thread::yield();
         const auto t0 = std::chrono::steady_clock::now();
         g.stop(cap);
         ok(f->finished.load(), "2: the job's token was stopped");

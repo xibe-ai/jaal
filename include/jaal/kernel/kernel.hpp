@@ -1080,19 +1080,44 @@ private:
         }
 
         const auto& plan = sources_.reconcile(*widened);
-        try {
-            for (auto& s : plan.stop)  stop_source(s.k, host);
-            for (auto& s : plan.keep)  keep_source(s.k, s.p);
-            for (auto& s : plan.start) start_source(s.k, s.p, host);
-        } catch (...) {
-            fault_raised(fault_site::effect, std::current_exception(), true);
+        // Each source by itself: the running set is already the new one, so
+        // a hook that throws must not skip the rest (one try around all of
+        // them left every later stream unstopped, or unstarted and counted
+        // as running for good). A source that did not start is forgotten:
+        // the next subscribe starts it again.
+        std::exception_ptr failed;
+        std::vector<src_key> unstarted;
+        const auto each = [&](auto&& f) {
+            try { f(); return true; }
+            catch (...) { if (!failed) failed = std::current_exception(); return false; }
+        };
+        for (auto& s : plan.stop)  (void)each([&] { stop_source(s.k, host); });
+        for (auto& s : plan.keep)  (void)each([&] { keep_source(s.k, s.p); });
+        for (auto& s : plan.start)
+            if (!each([&] { start_source(s.k, s.p, host); })) unstarted.push_back(s.k);
+        const std::size_t started = plan.start.size(), stopped = plan.stop.size(), kept = plan.keep.size(),
+                          dups = plan.duplicates.size();
+        for (const auto& k : unstarted) {
+            // Whatever of it the kernel itself started (a timer, a stream's
+            // origin) goes. A host's own source that threw in start is not
+            // told to stop: it never started, and what it left is its own.
+            std::visit([&]<class TK>(const TK&) {
+                using D = typename key_desc<TK>::type;
+                if constexpr (std::same_as<D, fx::every> || std::same_as<D, fx::stream>)
+                    (void)each([&] { stop_source(k, host); });
+            }, k);
+            sources_.forget(k);
         }
-        duplicates_ += plan.duplicates.size();
+        if (!unstarted.empty()) {
+            if constexpr (HasSubsKey<P>) subs_key_.reset();
+        }
+        if (failed) fault_raised(fault_site::effect, failed, true);
+        duplicates_ += dups;
         if (opt_.trace) {
             trace_event e{trace_kind::subscribe};
-            e.started = plan.start.size();
-            e.stopped = plan.stop.size();
-            e.kept    = plan.keep.size();
+            e.started = started;
+            e.stopped = stopped;
+            e.kept    = kept;
             emit_trace(e);
         }
     }

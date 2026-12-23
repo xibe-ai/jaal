@@ -50,7 +50,9 @@ int epoll_wait_for(int ep, epoll_event* evs, int max, bool& ms_only,
             tp = &ts;
         }
         const int n = ::epoll_pwait2(ep, evs, max, tp, nullptr);
-        if (n >= 0 || errno != ENOSYS) return n;
+        // (EPERM: a seccomp profile older than the call refuses it, where a
+        // kernel without it says ENOSYS; either way the old call serves)
+        if (n >= 0 || (errno != ENOSYS && errno != EPERM)) return n;
         ms_only = true;
     }
 #else

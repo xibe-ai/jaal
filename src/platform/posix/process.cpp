@@ -279,7 +279,20 @@ struct posix_process::impl {
             // once we let go (the exit_gone EOF below), so we must not: a
             // reap here would free the number while it still waits on it.
             int st = 0;
-            if (!is_valid(exit_gone)) ::waitpid(pid, &st, WNOHANG);
+            if (!is_valid(exit_gone)) {
+#if JAAL_OS_LINUX
+                // Killed is not dead yet: reaping at once finds it running and
+                // leaves the zombie this was written to prevent. Its pidfd
+                // reads ready the moment it has died -- microseconds for a
+                // SIGKILL; bounded, for a process the kernel cannot end.
+                if (is_valid(pidfd)) {
+                    pollfd p{static_cast<int>(pidfd), POLLIN, 0};
+                    int r;
+                    do r = ::poll(&p, 1, 100); while (r < 0 && errno == EINTR);
+                }
+#endif
+                ::waitpid(pid, &st, WNOHANG);
+            }
         }
         if (is_valid(pidfd)) close_handle(pidfd);
         if (is_valid(exit_ev)) close_handle(exit_ev);
@@ -375,8 +388,17 @@ result<posix_process> posix_process::spawn(const process_spec& spec) {
     std::vector<std::string> env_store;
     std::vector<char*>       envp;
     if (!spec.env.empty() || spec.env_is_complete) {
+        // spec.env layers on top: a name it sets REPLACES the parent's. Both
+        // in the block would leave it to the child which one it reads
+        // (getenv takes the first -- the parent's -- most shells the last).
         if (!spec.env_is_complete)
-            for (char** e = environ; e && *e; ++e) env_store.emplace_back(*e);
+            for (char** e = environ; e && *e; ++e) {
+                const std::string_view kv{*e};
+                const std::string_view name = kv.substr(0, kv.find('='));
+                bool set = false;
+                for (const auto& [k, v] : spec.env) set = set || k == name;
+                if (!set) env_store.emplace_back(kv);
+            }
         for (const auto& [k, v] : spec.env) env_store.push_back(k + "=" + v);
         envp.reserve(env_store.size() + 1);
         for (auto& e : env_store) envp.push_back(e.data());

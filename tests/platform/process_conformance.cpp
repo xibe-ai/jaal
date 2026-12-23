@@ -592,7 +592,58 @@ int main() {
             std::puts("process conformance[posix_process]: a dropped child leaves no zombie");
         }
     }
+
+    // ...and one dropped while it still RUNS: killed is not dead yet, and a
+    // reap that does not wait for the death left it a zombie for good.
+    {
+        ::pid_t pid = -1;
+        {
+            auto p = posix_fixture::runs_silently();
+            pid = static_cast<::pid_t>(p.id());
+        }   // destroyed running
+        bool gone = false;
+        for (int i = 0; i < 400 && !gone; ++i) {
+            const std::string stat = "/proc/" + std::to_string(pid) + "/stat";
+            const int fd = ::open(stat.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) { gone = true; break; }
+            ::close(fd);
+            ::usleep(5000);
+        }
+        if (!gone) {
+            std::fprintf(stderr, "process conformance[posix_process]: a running child %d, dropped, was never reaped\n", pid);
+            r |= 1;
+        } else {
+            std::puts("process conformance[posix_process]: a running child dropped is killed and reaped");
+        }
+    }
 #endif
+
+    // spec.env layers on the parent's environment: a name it sets REPLACES
+    // the parent's. Both in the block would leave the child's getenv with
+    // the parent's value (the first), whatever the shell on top did.
+    {
+        ::setenv("JAAL_T_ENV", "parent", 1);
+        pf::process_spec s;
+        s.argv = {"/usr/bin/env"};
+        s.env = {{"JAAL_T_ENV", "child"}};
+        auto p = posix_fixture::process::spawn(s);
+        std::string out;
+        if (p) {
+            // (its output is small: read after it has ended)
+            posix_fixture::run_out(*p);
+            if (auto h = p->stdout_handle()) out = drain(*h);
+        }
+        std::size_t n = 0;
+        for (std::size_t at = out.find("JAAL_T_ENV="); at != std::string::npos; at = out.find("JAAL_T_ENV=", at + 1))
+            n += (at == 0 || out[at - 1] == '\n') ? 1 : 0;
+        if (n != 1 || out.find("JAAL_T_ENV=child\n") == std::string::npos) {
+            std::fprintf(stderr, "process conformance[posix_process]: spec.env did not replace the parent's value (%zu entries)\n", n);
+            r |= 1;
+        } else {
+            std::puts("process conformance[posix_process]: spec.env replaces the parent's value");
+        }
+        ::unsetenv("JAAL_T_ENV");
+    }
 
     // A descriptor the parent opened WITHOUT close-on-exec must still not
     // reach the child: hosts hold logs and credential files open while they

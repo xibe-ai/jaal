@@ -159,6 +159,18 @@ static int timer_tests() {
     h.collect_due(c.now(), fired);
     if (fired.size() != 3 || fired[0].v != 1 || fired[1].v != 2 || fired[2].v != 3) return 29;
 
+    // ...and timers armed for the same instant, in the order they were armed
+    // (a heap alone gives A, C, B; and with one cancelled in the middle)
+    fired.clear();
+    for (int i = 1; i <= 7; ++i) h.after(c.now(), 5ms, Msg{i});
+    const auto gone = h.after(c.now(), 5ms, Msg{99});
+    for (int i = 8; i <= 12; ++i) h.after(c.now(), 5ms, Msg{i});
+    (void)h.cancel(gone);
+    c.advance(5ms);
+    h.collect_due(c.now(), fired);
+    if (fired.size() != 12) return 131;
+    for (int i = 0; i < 12; ++i)
+        if (fired[static_cast<std::size_t>(i)].v != i + 1) return 132;
     // "fire never" must not overflow into the past
     h.after(c.now(), sim_clock::duration::max(), Msg{0});
     if (h.next_deadline() != sim_clock::time_point::max()) return 30;

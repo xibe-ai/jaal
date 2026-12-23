@@ -176,6 +176,12 @@ public:
     }
 
     [[nodiscard]] std::size_t size() const noexcept { return running_.size(); }
+    /// A source the last plan said to start, and that did not: no longer
+    /// counted as running, so the next reconcile plans its start again.
+    /// After the plan has been walked (it refers into this storage).
+    void forget(const key& k) {
+        std::erase_if(running_, [&](const entry& e) { return e.k == k; });
+    }
     [[nodiscard]] bool contains(const key& k) const { return find(running_, k) != nullptr; }
 
     /// Would reconciling `next` change anything? Read-only: the running set

@@ -118,6 +118,11 @@ public:
         duration   period{};      // zero = one-shot
         Payload    payload;
         timer_id   id = 0;
+        // When it was armed, among all timers: equal deadlines fire in that
+        // order. A binary heap alone does not keep it (A, B, C armed for one
+        // instant came out A, C, B), and a program that arms two things for
+        // the same moment means the first one first.
+        std::uint64_t seq = 0;
     };
 
     /// Arm a one-shot timer. d may be in any unit; conversion saturates.
@@ -181,7 +186,7 @@ public:
         while (!heap_.empty() && heap_.front().when <= now) {
             auto e = std::move(heap_.front());
             pop_root();
-            out.push_back(e.payload);
+            out.push_back(e.period > duration::zero() ? e.payload : std::move(e.payload));   // (a one-shot's goes with it)
             if (e.period > duration::zero()) {
                 const auto next = saturate_add<Clock>(e.when, e.period);
                 e.when = next > now ? next : saturate_add<Clock>(now, e.period);
@@ -210,7 +215,9 @@ public:
 private:
     static constexpr std::size_t kNone = static_cast<std::size_t>(-1);
 
-    static bool later_than(const entry& a, const entry& b) noexcept { return a.when > b.when; }
+    static bool later_than(const entry& a, const entry& b) noexcept {
+        return a.when > b.when || (a.when == b.when && a.seq > b.seq);
+    }
 
     // A timer_id is (generation << 32) | slot-table index. The slot table
     // maps it to the entry's current position in heap_.
@@ -254,6 +261,7 @@ private:
 
     timer_id push(entry e) {
         const auto id = e.id;
+        e.seq = ++seq_;   // armed now (a repeating one, again): behind every timer already due then
         heap_.push_back(std::move(e));
         std::size_t i = heap_.size() - 1;
         note(i);
@@ -312,6 +320,7 @@ private:
     }
 
     std::vector<entry>          heap_;
+    std::uint64_t               seq_ = 0;   // arms so far (entry::seq)
     std::vector<slot_rec>       slots_;     // id -> position in heap_
     std::vector<std::uint32_t>  free_;      // slot-table entries to reuse
 };

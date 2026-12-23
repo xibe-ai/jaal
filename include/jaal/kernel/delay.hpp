@@ -62,10 +62,14 @@ template <class Rep, class Period>
     std::mutex                   m;
     std::condition_variable_any  cv;
     std::unique_lock             lk(m);
-    // wait_for returns the PREDICATE's value, so making the predicate "were
-    // we stopped" is what makes the result mean "stopped" rather than the
-    // easily-inverted "did not time out".
-    return cv.wait_for(lk, st, d, [&st] { return st.stop_requested(); });
+    // The token is asked AFTER the wait, not the wait's result taken: a
+    // stop that lands between the predicate's check and the wait's own lock
+    // makes libstdc++'s wait return false ("stopped, predicate not met"),
+    // which read here as "the time passed" -- and the caller went on to do
+    // the work it had just been asked to drop (one run in a hundred of
+    // worker_group_test, on a loaded machine).
+    (void)cv.wait_for(lk, st, d, [&st] { return st.stop_requested(); });
+    return st.stop_requested();
 }
 }  // namespace delay_detail
 

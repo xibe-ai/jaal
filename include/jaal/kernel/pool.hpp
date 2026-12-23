@@ -308,11 +308,14 @@ private:
         std::jthread t;
         try {
             // The thread co-owns the core, so it can report an error even
-            // if it outlives the pool.
-            t = std::jthread([c = c_, box](std::stop_token st) mutable {
+            // if it outlives the pool. Its stop token is the core's, one for
+            // every isolated task: shutdown raises it once, and a task that
+            // ends leaves nothing behind (a source kept per task grew by one
+            // for every stream a long-running program ever started).
+            t = std::jthread([c = c_, box] mutable {
                 job mine = std::move(*box);
                 box.reset();
-                run_guarded(*c, mine, std::move(st));
+                run_guarded(*c, mine, c->isolated_stop.get_token());
                 mine = nullptr;          // captures die before we count out
                 {
                     std::lock_guard lk(c->m);
@@ -330,14 +333,9 @@ private:
             post_job(std::move(*box));   // the OS refused a thread: use the pool
             return;
         }
-        std::stop_source src = t.get_stop_source();
+        // (A shutdown that ran since we counted this one in raised the
+        // core's stop: the task sees it, whichever came first.)
         t.detach();
-        std::lock_guard lk(c_->m);
-        // Shutdown may have run since we counted this one in. It already
-        // stopped the list, so stop this thread here.
-        if (c_->stopping) { src.request_stop(); return; }
-        try { c_->isolated.push_back(std::move(src)); }
-        catch (...) { src.request_stop(); }   // can't track it: don't let it run unasked
     }
 
 public:
@@ -448,8 +446,7 @@ private:
             } else {
                 c_->stopping = true;
                 dropped.swap(c_->queue);     // destroyed below, outside the lock
-                for (auto& s : c_->isolated) s.request_stop();
-                c_->isolated.clear();
+                c_->isolated_stop.request_stop();
                 workers.swap(workers_);
                 c_->to_exit = workers.size();
             }
@@ -554,7 +551,7 @@ private:
         std::condition_variable       cv;
         std::condition_variable       exited_cv;
         std::deque<job>               queue;
-        std::vector<std::stop_source> isolated;
+        std::stop_source              isolated_stop;   // every isolated task's token: raised at shutdown
         std::size_t                   idle     = 0;
         std::size_t                   exited   = 0;
         std::size_t                   to_exit  = 0;   // workers alive at shutdown
