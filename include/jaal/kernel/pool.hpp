@@ -294,28 +294,37 @@ private:
 
     /// Run on a thread of its own, detached. For work that may never return.
     void post_isolated_job(job j) {
-        {
-            std::lock_guard lk(c_->m);
-            if (c_->stopping) return;
-            ++c_->isolated_running;      // counted BEFORE the thread exists,
-                                         // so a shutdown racing this post
-                                         // still waits for it
-        }
         // The job lives in a box we keep a hold of: if the OS refuses the
         // thread, the half-built thread state is destroyed and would take
         // the job with it.
         auto box = std::make_shared<job>(std::move(j));
+        // Its stop source is ours, listed before the thread exists and taken
+        // off the list by the thread as it counts out. It used to be the
+        // thread's own, pushed after the start and never removed: every
+        // isolated job a long-lived pool ever ran left one behind.
+        std::stop_source src;
+        std::uint64_t id = 0;
+        {
+            std::lock_guard lk(c_->m);
+            if (c_->stopping) return;
+            id = ++c_->isolated_seq;
+            c_->isolated.push_back({id, src});
+            ++c_->isolated_running;      // counted BEFORE the thread exists,
+                                         // so a shutdown racing this post
+                                         // still waits for it
+        }
         std::jthread t;
         try {
             // The thread co-owns the core, so it can report an error even
             // if it outlives the pool.
-            t = std::jthread([c = c_, box](std::stop_token st) mutable {
+            t = std::jthread([c = c_, box, id, st = src.get_token()]() mutable {
                 job mine = std::move(*box);
                 box.reset();
                 run_guarded(*c, mine, std::move(st));
                 mine = nullptr;          // captures die before we count out
                 {
                     std::lock_guard lk(c->m);
+                    forget_isolated(*c, id);
                     --c->isolated_running;
                     if (c->abandoned) detail::strays::left();
                 }
@@ -324,20 +333,14 @@ private:
         } catch (...) {
             {
                 std::lock_guard lk(c_->m);
+                forget_isolated(*c_, id);
                 --c_->isolated_running;  // no thread was created
                 if (c_->abandoned) detail::strays::left();
             }
             post_job(std::move(*box));   // the OS refused a thread: use the pool
             return;
         }
-        std::stop_source src = t.get_stop_source();
         t.detach();
-        std::lock_guard lk(c_->m);
-        // Shutdown may have run since we counted this one in. It already
-        // stopped the list, so stop this thread here.
-        if (c_->stopping) { src.request_stop(); return; }
-        try { c_->isolated.push_back(std::move(src)); }
-        catch (...) { src.request_stop(); }   // can't track it: don't let it run unasked
     }
 
 public:
@@ -441,6 +444,7 @@ private:
                                    bool rewait) noexcept {
         std::vector<std::jthread> workers;
         std::deque<job> dropped;
+        std::vector<isolated_entry> to_stop;
         {
             std::lock_guard lk(c_->m);
             if (c_->stopping) {
@@ -448,13 +452,16 @@ private:
             } else {
                 c_->stopping = true;
                 dropped.swap(c_->queue);     // destroyed below, outside the lock
-                for (auto& s : c_->isolated) s.request_stop();
-                c_->isolated.clear();
+                to_stop.swap(c_->isolated);
                 workers.swap(workers_);
                 c_->to_exit = workers.size();
             }
         }
         dropped.clear();
+        // Outside the lock: request_stop() runs the jobs' stop callbacks
+        // inline, and one that posts to this pool (or waits on a lock a
+        // poster holds) would deadlock against us holding c_->m.
+        for (auto& e : to_stop) e.src.request_stop();
         for (auto& w : workers) w.request_stop();
         c_->cv.notify_all();
 
@@ -549,12 +556,18 @@ private:
     }
 
     // Everything a worker touches. Co-owned by the pool and every worker.
+    struct isolated_entry {
+        std::uint64_t    id;
+        std::stop_source src;
+    };
     struct core {
         std::mutex                    m;
         std::condition_variable       cv;
         std::condition_variable       exited_cv;
         std::deque<job>               queue;
-        std::vector<std::stop_source> isolated;
+        // The isolated jobs still running, so shutdown can ask each to stop.
+        std::vector<isolated_entry>   isolated;
+        std::uint64_t                 isolated_seq = 0;
         std::size_t                   idle     = 0;
         std::size_t                   exited   = 0;
         std::size_t                   to_exit  = 0;   // workers alive at shutdown
@@ -570,6 +583,11 @@ private:
         bool                          abandoned = false;
         error_fn                      on_error;
     };
+
+    // Call with c.m held. After a shutdown the list is already empty.
+    static void forget_isolated(core& c, std::uint64_t id) noexcept {
+        std::erase_if(c.isolated, [id](const isolated_entry& e) { return e.id == id; });
+    }
 
     void spawn_worker() {                           // call with c_->m held
         try {

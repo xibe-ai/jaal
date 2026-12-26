@@ -44,6 +44,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <stop_token>
 #include <type_traits>
 #include <utility>
 
@@ -241,6 +242,54 @@ public:
         --waiters_;
         Notify on_exit{*this};
         return {detail::guard::call<F, held_cap, T&>(f, value_, args...), ok};
+    }
+
+    /// wait_with_for that a stop request ends AT ONCE. A long-lived job
+    /// (a stream, a watcher) waiting on shared state used to slice its wait
+    /// so it would notice its stop within a slice; the loop that stopped it
+    /// then sat out the rest of that slice at teardown. Here the stop itself
+    /// wakes the wait. The body runs either way; `second` is whether pred
+    /// held, so a caller tells "stopped" from "ready" with st.stop_requested().
+    template <class Rep, class Period, class P, class F, class... Args>
+    auto wait_with_for(const unlocked&, std::stop_token st,
+                       std::chrono::duration<Rep, Period> d, P pred, F f, Args... args)
+        -> std::pair<detail::guard::body_result_t<F, held_cap, T&, Args...>, bool> {
+        check<F, T&, Args...>();
+        check_pred<P, Args...>();
+        detail::cap::require_unlocked("guarded::wait_with_for");
+        detail::guard::hold<R::value> h;
+        std::unique_lock lk(m_);
+        ++waiters_;
+        const bool ok = cv_.wait_for(lk, std::move(st), d, [&] {
+            return pred(std::as_const(value_), std::as_const(args)...);
+        });
+        --waiters_;
+        Notify on_exit{*this};
+        return {detail::guard::call<F, held_cap, T&>(f, value_, args...), ok};
+    }
+
+    /// A bounded wait that only LOOKS: body([held<R>,] const T&, args...).
+    /// Nothing changed, so leaving wakes nobody. wait_with_for has to wake
+    /// the other waiters on its way out (its body may have made their
+    /// predicate true), and with many threads waiting on one value that is
+    /// every waiter waking every other one for each change: use this when
+    /// the wait is for a revision to read, not a thing to take. Ends at once
+    /// on `st` (pass {} for a wait nothing stops).
+    template <class Rep, class Period, class P, class F, class... Args>
+    auto wait_read_for(const unlocked&, std::stop_token st,
+                       std::chrono::duration<Rep, Period> d, P pred, F f, Args... args)
+        -> std::pair<detail::guard::body_result_t<F, held_cap, const T&, Args...>, bool> {
+        check<F, const T&, Args...>();
+        check_pred<P, Args...>();
+        detail::cap::require_unlocked("guarded::wait_read_for");
+        detail::guard::hold<R::value> h;
+        std::unique_lock lk(m_);
+        ++waiters_;
+        const bool ok = cv_.wait_for(lk, std::move(st), d, [&] {
+            return pred(std::as_const(value_), std::as_const(args)...);
+        });
+        --waiters_;
+        return {detail::guard::call<F, held_cap, const T&>(f, std::as_const(value_), args...), ok};
     }
 
     /// Run a callback whose type a LIBRARY fixed (a `std::function<void(T&)>`

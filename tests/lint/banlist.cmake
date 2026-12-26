@@ -48,8 +48,11 @@ set(ban_thread      "std::j?thread([^_:]|$)")
 set(ban_os_thread   "(^|[^A-Za-z0-9_])(CreateThread|CreateRemoteThread|_beginthreadex?|pthread_create|QueueUserWorkItem|CreateThreadpool(Work|Timer|Wait|Io)|SubmitThreadpoolWork|TrySubmitThreadpoolCallback|RegisterWaitForSingleObject|CreateTimerQueueTimer|dispatch_(async|after|group_async|barrier_async|apply)[_f]*)[ \t]*[(]")
 set(ban_detach      "\\.detach\\(\\)")
 set(ban_async       "std::async[^_]")
-set(ban_mutex       "std::(shared_|recursive_|timed_)?mutex[^_]")
-set(ban_atomic      "std::atomic[^_]")
+# pthread locks are the same thing spelled in C.
+set(ban_mutex       "std::(shared_|recursive_|timed_|shared_timed_|recursive_timed_)?mutex[^_]|(^|[^A-Za-z0-9_])pthread_(mutex|rwlock|spin)_[a-z]+[ \t]*[(]")
+# std::atomic<T>, and the typedefs that are one: atomic_flag, atomic_bool,
+# atomic_uint64_t, ... and atomic_ref, which makes one of a plain object. `std::atomic[^_]` let every one of those through.
+set(ban_atomic      "std::atomic(_ref|_flag|_bool|_u?(char|short|int|long|llong)|_s?char|_char(8|16|32)_t|_wchar_t|_u?int(_least|_fast)?(8|16|32|64)_t|_u?int(ptr|max)_t|_size_t|_ptrdiff_t|_(un)?signed_lock_free)?([^_A-Za-z0-9]|$)")
 set(ban_thread_local "thread_local")
 set(ban_const_cast  "const_cast")
 set(ban_sink_access "sink_access")
@@ -58,7 +61,8 @@ set(ban_loop_key    "loop_key")
 set(ban_cap_mint    "cap_access::|thread_root[(]")
 set(ban_call_once   "std::call_once")
 # A future's get()/wait() blocks; holding one is how a file reaches them.
-set(ban_future      "std::(shared_)?future<")
+# A promise or packaged_task is the other end of the same wait.
+set(ban_future      "std::(shared_)?future<|std::(promise|packaged_task)<")
 # atomic::wait(old, order) or atomic<bool>::wait(true|false). A reactor's
 # wait(timeout) has neither shape. Same rule hidden_locks.py used.
 set(ban_atomic_wait "(\\.|->)wait[(]([^,()]+, *std::memory_order[_a-z:]*|true|false)[)]")

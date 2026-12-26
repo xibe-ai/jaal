@@ -369,6 +369,37 @@ static int guarded_tests(const jaal::unlocked& cap) {
             [](const int& x) { return x > 0; }, [](int& x) { return x; });
         if (!held2 || got2 != 7 || std::chrono::steady_clock::now() - t1 > 2s) return 209;
     }
+
+    // A stop ends the wait at once (not at the end of its budget), and the
+    // read-only wait wakes for a writer like the other one does.
+    {
+        using namespace std::chrono_literals;
+        static jaal::guarded<int> v(0);
+        std::stop_source src;
+        std::jthread stopper([&src] {
+            std::this_thread::sleep_for(20ms);
+            src.request_stop();
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        auto [got, held] = v.wait_with_for(cap, src.get_token(), 30s,
+            [](const int& x) { return x > 0; }, [](int& x) { return x; });
+        if (held || got != 0 || std::chrono::steady_clock::now() - t0 > 5s) return 210;
+        const auto t1 = std::chrono::steady_clock::now();
+        auto [got2, held2] = v.wait_read_for(cap, src.get_token(), 30s,
+            [](const int& x) { return x > 0; }, [](const int& x) { return x; });
+        if (held2 || got2 != 0 || std::chrono::steady_clock::now() - t1 > 5s) return 211;
+
+        std::jthread writer([] {
+            std::this_thread::sleep_for(20ms);
+            jaal::thread_root([](const jaal::unlocked& tc) {
+                v.with(tc, [](int& x) { x = 9; });
+            });
+        });
+        const auto t2 = std::chrono::steady_clock::now();
+        auto [got3, held3] = v.wait_read_for(cap, std::stop_token{}, 30s,
+            [](const int& x) { return x > 0; }, [](const int& x) { return x; });
+        if (!held3 || got3 != 9 || std::chrono::steady_clock::now() - t2 > 5s) return 212;
+    }
     return 0;
 }
 

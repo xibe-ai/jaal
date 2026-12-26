@@ -34,9 +34,11 @@ namespace jaal::kernel {
 
 class worker_group {
   public:
-    /// `max_workers` caps concurrent jobs. Jobs are isolated (a thread each),
-    /// because they typically block on IO; one is right for a group that
-    /// serializes its own work.
+    /// Every job gets a thread of its own (they typically block on IO), so
+    /// jobs posted here run CONCURRENTLY: the group does not queue or
+    /// serialize them, and `max_workers` does not cap them (it sizes the
+    /// underlying pool's queued workers, which a group never uses). A group
+    /// whose jobs must not overlap posts one job that loops.
     explicit worker_group(unsigned max_workers = 1,
                           pool::error_fn on_error = {})
         : pool_(max_workers, std::move(on_error)) {}
