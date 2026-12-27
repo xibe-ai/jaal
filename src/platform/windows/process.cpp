@@ -192,6 +192,7 @@ struct windows_process::impl {
     owned_handle  out_r, err_r, in_w;
     DWORD         pid    = 0;
     bool          reaped = false;
+    bool          outlives = false;   // dropped, it goes on (process_spec::outlives)
 };
 
 windows_process::windows_process() : p_(std::make_unique<impl>()) {}
@@ -199,7 +200,7 @@ windows_process::windows_process(windows_process&&) noexcept            = defaul
 windows_process& windows_process::operator=(windows_process&&) noexcept = default;
 
 windows_process::~windows_process() {
-    if (!p_ || p_->reaped || !p_->process) return;
+    if (!p_ || p_->reaped || !p_->process || p_->outlives) return;
     // Still running and nobody reaped it: take the tree down rather than
     // leak it. KILL_ON_JOB_CLOSE would do it when the job handle closes;
     // terminating first makes it happen before we return.
@@ -315,7 +316,8 @@ result<windows_process> windows_process::spawn(const process_spec& spec) {
     if (!job) return std::unexpected(win_error("CreateJobObject"));
     s.job = owned_handle{job};
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
-    lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    s.outlives = spec.outlives;
+    lim.BasicLimitInformation.LimitFlags = spec.outlives ? 0 : JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim, sizeof(lim));
 
     // ── command line, environment, directory ──────────────────────────

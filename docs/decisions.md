@@ -1152,7 +1152,8 @@ short, and on Linux the best of them under 17 ms.
 
 **Cost.** Breaking for anything that implements `Reactor` outside jaal
 (none known). Windows uses one more of WaitForMultipleObjects' 64 slots,
-so `max_watched` is 62. `wait_hint()` may return any duration.
+so `max_watched` is 62. (Since: pipes share one event and don't count
+against it; it is 61, for everything else.) `wait_hint()` may return any duration.
 
 ## D47. A tuple protocol is an interface, not a list of fields
 

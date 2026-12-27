@@ -122,6 +122,7 @@ struct socket_watch {
 // reactor never peeks: on a synchronous handle the peek would queue behind it.
 struct pipe_reader {
     HANDLE            pipe   = nullptr;
+    HANDLE            any    = nullptr;   // the reactor's (not ours to close): some pipe's read returned
     HANDLE            ready  = nullptr;   // manual reset: the read returned
     HANDLE            rearm  = nullptr;   // auto reset: read again
     HANDLE            quit   = nullptr;   // manual reset
@@ -148,16 +149,19 @@ struct pipe_reader {
                 if (!pipe_gone(e) && e != ERROR_OPERATION_ABORTED) {
                     r.can_block.store(false, std::memory_order_release);
                     ::SetEvent(r.ready);
+                    ::SetEvent(r.any);
                     return 0;
                 }
             }
-            ::SetEvent(r.ready);
+            ::SetEvent(r.ready);   // which, then that one did: the reactor clears `any` before it asks
+            ::SetEvent(r.any);
         }
     }
 
-    static std::unique_ptr<pipe_reader> start(HANDLE h) {
+    static std::unique_ptr<pipe_reader> start(HANDLE h, HANDLE any) {
         auto r   = std::make_unique<pipe_reader>();
         r->pipe  = h;
+        r->any   = any;
         r->ready = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
         r->rearm = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
         r->quit  = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -217,6 +221,7 @@ struct wait_reactor::state {
     enum class kind : std::uint8_t { waitable, stream, file, pipe, socket, messages };
 
     HANDLE wake = nullptr;
+    HANDLE piped = nullptr;                   // some pipe reader's read returned (manual reset)
     HANDLE timer = nullptr;                   // precise timeouts; may be NULL
     struct slot {
         HANDLE                       h     = nullptr;
@@ -230,12 +235,14 @@ struct wait_reactor::state {
     std::vector<slot>          slots;
     std::vector<std::uint32_t> free;
     std::uint64_t              os_waits = 0;   // reactor thread only
+    std::size_t                turn = 0;       // the slot asked first next time (see probe)
 
     state() { timer_res_acquire(); }
 
     ~state() {
         slots.clear();                        // stop the pipe readers first
         if (wake) ::CloseHandle(wake);
+        if (piped) ::CloseHandle(piped);
         if (timer) ::CloseHandle(timer);
         timer_res_release();
     }
@@ -243,6 +250,14 @@ struct wait_reactor::state {
     [[nodiscard]] std::size_t live_count() const noexcept {
         return static_cast<std::size_t>(
             std::count_if(slots.begin(), slots.end(), [](const slot& s) { return s.live; }));
+    }
+
+    /// Slots that take a place of their own in the wait: all but pipes (one
+    /// event for all of them) and files (always ready).
+    [[nodiscard]] static bool takes_place(kind k) noexcept { return k != kind::pipe && k != kind::file; }
+    [[nodiscard]] std::size_t places() const noexcept {
+        return static_cast<std::size_t>(std::count_if(
+            slots.begin(), slots.end(), [](const slot& s) { return s.live && takes_place(s.k); }));
     }
 
     /// Is any live slot the message queue? Decides the wait primitive.
@@ -256,7 +271,7 @@ struct wait_reactor::state {
     // the handle's I/O lock, and would block the free-space query (and a
     // write, on a duplex pipe). Write interest is short-lived backpressure.
     // If the thread can't be made, the pipe is polled too.
-    static void apply(slot& sl) {
+    void apply(slot& sl) const {
         if (sl.k == kind::socket) {
             if (!sl.sock) sl.sock = socket_watch::start(sl.h);
             if (sl.sock) ::SetEvent(sl.sock->ev);   // a new interest: ask again now
@@ -264,7 +279,7 @@ struct wait_reactor::state {
         }
         if (sl.k != kind::pipe) return;
         if (sl.what == interest::read) {
-            if (!sl.reader) sl.reader = pipe_reader::start(sl.h);
+            if (!sl.reader) sl.reader = pipe_reader::start(sl.h, piped);
         } else {
             sl.reader.reset();
         }
@@ -303,7 +318,7 @@ result<void> wait_reactor::registration::modify(interest what) {
                                            "modify: registration is empty"));
     auto& sl = s->slots[slot_];
     sl.what  = what;
-    state::apply(sl);
+    s->apply(sl);
     return {};
 }
 
@@ -322,6 +337,11 @@ result<wait_reactor> wait_reactor::create() {
                                      "CreateEventW for reactor wake"});
     auto s  = std::make_shared<state>();
     s->wake = ev;
+    s->piped = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!s->piped)
+        return std::unexpected(error{std::errc::io_error,
+                                     static_cast<std::int32_t>(::GetLastError()),
+                                     "CreateEventW for reactor pipes"});
     s->timer = make_precise_timer();
     return wait_reactor(std::move(s));
 }
@@ -340,7 +360,7 @@ result<std::uint32_t> add_slot(State& s, HANDLE h, std::uint64_t token,
         if (sl.live && sl.h == h)
             return std::unexpected(error::make(std::errc::file_exists,
                                                "watch: handle already watched by this reactor"));
-    if (s.live_count() >= wait_reactor::max_watched)
+    if (State::takes_place(k) && s.places() >= wait_reactor::max_watched)
         return std::unexpected(error::make(std::errc::too_many_files_open,
                                            "watch: WaitForMultipleObjects takes at most 64 handles"));
     std::uint32_t idx;
@@ -359,7 +379,7 @@ result<std::uint32_t> add_slot(State& s, HANDLE h, std::uint64_t token,
     sl.live   = true;
     sl.reader.reset();
     sl.sock.reset();
-    State::apply(sl);
+    s.apply(sl);
     return idx;
 }
 }  // namespace
@@ -499,7 +519,12 @@ result<wait_result> wait_reactor::wait(wait_timeout wt) {
             out.woken = true;
             any = true;
         }
-        for (auto& sl : s.slots) {
+        ::ResetEvent(s.piped);               // before asking: a read that returns after sets it again
+        // From where the last full answer ended: with more ready than one
+        // answer holds, the same few would be told of every time.
+        const std::size_t n = s.slots.size(), first = n ? s.turn % n : 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            auto& sl = s.slots[(first + i) % n];
             if (!sl.live || out.count >= std::size(out.ready)) continue;
             const bool r = wants_read(sl.what), w = wants_write(sl.what);
             readiness rd{};
@@ -563,6 +588,7 @@ result<wait_result> wait_reactor::wait(wait_timeout wt) {
             if (!rd.readable && !rd.writable && !rd.hangup && !rd.error) continue;
             rd.token = sl.token;
             out.ready[out.count++] = rd;
+            if (out.count == std::size(out.ready)) s.turn = first + i + 1;
             any = true;
         }
         return any;
@@ -596,13 +622,14 @@ result<wait_result> wait_reactor::wait(wait_timeout wt) {
                                          "SetWaitableTimer"});
     }
     std::vector<HANDLE> hs;
-    hs.reserve(s.slots.size() + 2);
+    hs.reserve(max_watched + 3);
 
     for (;;) {
-        // The wait list: the waker, every handle whose signal means
-        // something for its interest, and each pipe reader that's armed.
+        // The wait list: the waker, the pipe readers' event, and every
+        // handle whose signal means something for its interest.
         hs.clear();
         hs.push_back(s.wake);
+        hs.push_back(s.piped);
         if (precise) hs.push_back(s.timer);
         for (auto& sl : s.slots) {
             if (!sl.live) continue;
@@ -613,9 +640,6 @@ result<wait_result> wait_reactor::wait(wait_timeout wt) {
                 hs.push_back(sl.h);
             } else if (sl.k == kind::socket && sl.sock) {
                 hs.push_back(sl.sock->ev);
-            } else if (sl.k == kind::pipe && r && sl.reader && sl.reader->armed
-                       && sl.reader->can_block.load(std::memory_order_acquire)) {
-                hs.push_back(sl.reader->ready);
             }
         }
 

@@ -19,14 +19,15 @@
 //     not block until data arrives. This is why stdin under mintty/MSYS2
 //     busy-spun in maya. A pipe watched for reading gets a small thread
 //     parked in a zero-byte ReadFile (it consumes nothing); when that
-//     returns, an event the reactor waits on is set. So an idle pipe costs
-//     no wakeups. A failed peek is reported as hangup.
+//     returns, an event the reactor waits on is set -- one for all its
+//     pipes, so their number has no limit (a terminal multiplexer's shells).
+//     So an idle pipe costs no wakeups. A failed peek is reported as hangup.
 //   * interest is honoured: a console or file is always writable, a pipe is
 //     writable while it has free space (polled only while that's wanted and
 //     the pipe is full, since nothing signals space freeing up), and a plain
 //     waitable reports whatever was asked for when it's signalled.
-//   * WaitForMultipleObjects takes at most 64 handles. watch() refuses the
-//     65th with an error instead of failing every later wait.
+//   * WaitForMultipleObjects takes at most 64 handles. watch() refuses one
+//     too many (max_watched) with an error instead of failing every later wait.
 
 #include <chrono>
 #include <cstdint>
@@ -76,9 +77,10 @@ public:
         std::uint32_t        slot_ = 0;
     };
 
-    /// Max handles: the WaitForMultipleObjects limit (64) minus the waker
-    /// and the precise-timeout timer.
-    static constexpr std::size_t max_watched = 62;
+    /// Max handles that are not pipes or files (those take no place in the
+    /// wait): the WaitForMultipleObjects limit (64) minus the waker, the
+    /// pipes' event and the precise-timeout timer.
+    static constexpr std::size_t max_watched = 61;
 
     [[nodiscard]] static result<wait_reactor> create();
 

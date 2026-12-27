@@ -59,6 +59,7 @@
 #  include <csignal>
 #  include <fcntl.h>
 #  include <pthread.h>
+#  include <sys/wait.h>
 #  include <unistd.h>
 #endif
 #if JAAL_OS_LINUX
@@ -448,6 +449,27 @@ int main() {
     // runs the real backend alone.
     int r = suite<windows_fixture>(windows_fixture::name);
 
+    // One that may outlive us, dropped while it runs: it goes on.
+    {
+        auto s = windows_fixture::cmd("ping -n 30 127.0.0.1 >nul");
+        s.outlives = true;
+        HANDLE h = nullptr;
+        {
+            auto p = windows_fixture::process::spawn(s).value();
+            h = ::OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(p.id()));
+        }
+        if (!h || ::WaitForSingleObject(h, 100) != WAIT_TIMEOUT) {
+            std::fputs("process conformance[windows_process]: a child that may outlive us was killed\n", stderr);
+            r |= 1;
+        } else {
+            std::puts("process conformance[windows_process]: a child that may outlive us goes on");
+        }
+        if (h) {
+            ::TerminateProcess(h, 0);
+            ::CloseHandle(h);
+        }
+    }
+
     // close_stdin() is EOF for the child: `findstr` ends by itself.
     {
         auto spec = windows_fixture::cmd("findstr x & <nul set /p =done");
@@ -617,6 +639,27 @@ int main() {
         }
     }
 #endif
+
+    // One that may outlive us, dropped while it runs: it goes on.
+    {
+        auto s = posix_fixture::sh("sleep 5");
+        s.outlives = true;
+        ::pid_t pid = -1;
+        {
+            auto p = posix_fixture::process::spawn(s).value();
+            pid = static_cast<::pid_t>(p.id());
+        }
+        ::usleep(50000);
+        int st = 0;
+        if (::waitpid(pid, &st, WNOHANG) != 0) {
+            std::fputs("process conformance[posix_process]: a child that may outlive us was killed\n", stderr);
+            r |= 1;
+        } else {
+            std::puts("process conformance[posix_process]: a child that may outlive us goes on");
+        }
+        ::kill(-pid, SIGKILL);
+        ::waitpid(pid, &st, 0);
+    }
 
     // spec.env layers on the parent's environment: a name it sets REPLACES
     // the parent's. Both in the block would leave the child's getenv with

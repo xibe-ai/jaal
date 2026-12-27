@@ -256,6 +256,7 @@ struct posix_process::impl {
     bool        claimed_group = false;
     bool        adopted       = false;
     bool        reaped     = false;
+    bool        outlives   = false;   ///< dropped, it goes on (process_spec::outlives)
     bool        exit_exact = false;
     exit_status status{};
 
@@ -268,7 +269,10 @@ struct posix_process::impl {
         // without blocking. We do NOT wait — a destructor that can hang is
         // worse than a zombie. The pidfd is closed only after: signalling a
         // closed fd number could hit whatever another thread opened there.
-        if (pid > 0 && !reaped) {
+        if (pid > 0 && !reaped && outlives) {
+            int st = 0;
+            if (!is_valid(exit_gone)) ::waitpid(pid, &st, WNOHANG);
+        } else if (pid > 0 && !reaped) {
             if (leads_own_group()) ::kill(-pid, SIGKILL);
 #if JAAL_OS_LINUX
             if (!signal_via_pidfd(pidfd, SIGKILL)) ::kill(pid, SIGKILL);
@@ -355,6 +359,7 @@ result<posix_process> posix_process::spawn(const process_spec& spec) {
     posix_process self;
     auto& s = *self.p_;
     s.merged = spec.merge_stderr;
+    s.outlives = spec.outlives;
 
     const bool want_out = spec.stdout_to == stream_to::pipe;
     const bool want_err = spec.stderr_to == stream_to::pipe && !s.merged;

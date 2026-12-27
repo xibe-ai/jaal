@@ -10,12 +10,17 @@
 //      writable is reported; modify back to read and it's quiet again
 //   5. dropping a registration whose reader is parked in ReadFile returns
 //      (the thread is cancelled), and the pipe still works afterwards
+//   6. more pipes than WaitForMultipleObjects takes handles: every one is
+//      watched, and with all of them ready every one is told of in turn
 
 #include <jaal/platform.hpp>
 
 #include <chrono>
 #include <cstdio>
+#include <memory>
+#include <set>
 #include <thread>
+#include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
@@ -178,6 +183,32 @@ int drop_while_parked() {
     return 0;
 }
 
+int more_pipes_than_handles() {
+    auto r = pf::wait_reactor::create().value();
+    std::vector<std::unique_ptr<pipe_pair>> ps;
+    std::vector<pf::wait_reactor::registration> regs;
+    for (std::uint64_t i = 0; i < 100; ++i) {
+        ps.push_back(std::make_unique<pipe_pair>());
+        auto reg = r.watch(ps.back()->r, pf::interest::read, i);
+        CHECK(reg.has_value());
+        regs.push_back(std::move(*reg));
+    }
+    CHECK(r.wait(50ms).value().timeout);
+    DWORD n;
+    ::WriteFile(ps[97]->w, "x", 1, &n, nullptr);
+    auto one = r.wait(5s).value();
+    CHECK(one.count == 1 && one.ready[0].token == 97);
+    for (auto& p : ps) ::WriteFile(p->w, "x", 1, &n, nullptr);
+    std::set<std::uint64_t> told;   // (none is read: the first ones stay ready)
+    for (int k = 0; k < 50 && told.size() < ps.size(); ++k) {
+        auto a = r.wait(1s).value();
+        for (int i = 0; i < a.count; ++i) told.insert(a.ready[i].token);
+    }
+    CHECK(told.size() == ps.size());
+    regs.clear();   // before the pipes close
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -190,6 +221,8 @@ int main() {
     if (int rc = write_interest_follows_free_space()) return rc;
     std::puts("drop");
     if (int rc = drop_while_parked()) return rc;
+    std::puts("many");
+    if (int rc = more_pipes_than_handles()) return rc;
     std::puts("windows_pipe_test: ok");
     return 0;
 }

@@ -85,6 +85,13 @@ struct process_spec {
     /// is about who dies.
     bool new_session = true;
 
+    /// The child, and what it starts, may go on after us: dropping the
+    /// process leaves them running (else it kills them), and on Windows
+    /// neither does its exit take what it started with it. For a program
+    /// that opens another for the user -- a link's browser, which is often
+    /// the opener's own child.
+    bool outlives = false;
+
     /// Windows only, ignored elsewhere. When set, used verbatim as the
     /// command line instead of quoting `argv`. cmd.exe does not parse its
     /// line by CommandLineToArgvW rules, so `cmd /S /C "..."` must be passed

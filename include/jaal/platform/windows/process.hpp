@@ -44,6 +44,7 @@ class windows_process {
     windows_process& operator=(const windows_process&) = delete;
     /// Kills the job if the child is still running: an owner that drops a
     /// live child is a bug, and a leaked tree is worse than a killed one.
+    /// (Not one spawned with `outlives`: that goes on.)
     ~windows_process();
 
     [[nodiscard]] static result<windows_process> spawn(const process_spec& spec);

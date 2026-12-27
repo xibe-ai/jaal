@@ -113,7 +113,7 @@ result<void> ensure_private_dir(const std::string& dir) {
 
 result<void> write_file_atomic(const std::string& path, const std::string& bytes) {
     make_parent_dirs(path);
-    const std::wstring w = widen(path), tmp = w + L".tmp";
+    const std::wstring w = widen(path), tmp = w + L"." + std::to_wstring(::GetCurrentProcessId()) + L".tmp";  // (two can save at once)
     const HANDLE f = ::CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return std::unexpected(win_error("CreateFile"));
     std::size_t off = 0;
@@ -128,9 +128,20 @@ result<void> write_file_atomic(const std::string& path, const std::string& bytes
         }
         off += put;
     }
+    // On disk before it takes the name: a rename the disk has, of bytes it
+    // hasn't, is an empty file after a power cut.
+    const bool synced = ::FlushFileBuffers(f) != 0;
+    const DWORD flush_error = ::GetLastError();
     ::CloseHandle(f);
-    if (!::MoveFileExW(tmp.c_str(), w.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return std::unexpected(win_error("MoveFileEx"));
+    if (!synced) {
+        ::DeleteFileW(tmp.c_str());
+        return std::unexpected(win_error("FlushFileBuffers", flush_error));
+    }
+    if (!::MoveFileExW(tmp.c_str(), w.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD e = ::GetLastError();
+        ::DeleteFileW(tmp.c_str());
+        return std::unexpected(win_error("MoveFileEx", e));
+    }
     return {};
 }
 
