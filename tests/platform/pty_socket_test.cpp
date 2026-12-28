@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
@@ -99,6 +100,37 @@ int pty_test() {
     return 0;
 }
 
+#if !JAAL_OS_WINDOWS
+/// env_is_complete: the child has what it's given and nothing of ours.
+int env_test() {
+    ::setenv("JAAL_OURS", "1", 1);
+    for (const bool complete : {true, false}) {
+        auto r = pf::native_reactor::create();
+        CHECK(r.has_value());
+        pf::pty_spec spec;
+        spec.argv = {"/bin/sh", "-c", "echo \"[$JAAL_OURS$JAAL_ITS]\""};
+        spec.env = {{"JAAL_ITS", "2"}};
+        spec.env_is_complete = complete;
+        auto p = pf::native_pty::spawn(spec);
+        CHECK(p.has_value());
+        auto reg = r->watch(p->output().get(), pf::interest::read, 7);
+        CHECK(reg.has_value());
+        std::string out;
+        char buf[4096];
+        CHECK(pump(*r, [&](const pf::readiness&) {
+            for (;;) {
+                auto n = p->read_some(buf, sizeof buf);
+                if (!n) return false;
+                if (*n == 0) return true;
+                out.append(buf, *n);
+            }
+        }));
+        CHECK(out.find(complete ? "[2]" : "[12]") != std::string::npos);
+    }
+    return 0;
+}
+#endif
+
 int socket_test() {
     auto r = pf::native_reactor::create();
     CHECK(r.has_value());
@@ -169,6 +201,9 @@ int main(int argc, char** argv) {
     }
     if (only != "socket") {
         if (int rc = pty_test()) return rc;
+#if !JAAL_OS_WINDOWS
+        if (int rc = env_test()) return rc;
+#endif
         std::fprintf(stderr, "pty ok\n");
     }
     return 0;

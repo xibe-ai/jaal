@@ -56,8 +56,13 @@ struct pty_spec {
     /// started as a login shell where that means something (POSIX: argv[0]
     /// with a leading '-').
     std::vector<std::string> argv;
-    /// Layered over the parent's environment (KEY, VALUE).
+    /// Layered over the parent's environment (KEY, VALUE) -- or, with
+    /// `env_is_complete`, all of it: a server's shells belong to the terminal
+    /// that asked for them, not to whatever started the server (its display,
+    /// its ssh session). Where a process can't start without a variable
+    /// (Windows: SystemRoot), complete still means layered.
     std::vector<std::pair<std::string, std::string>> env;
+    bool env_is_complete = false;
     /// Empty inherits the parent's; a directory that doesn't exist falls back
     /// to the home directory rather than failing the spawn.
     std::string cwd;

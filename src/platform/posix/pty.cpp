@@ -204,7 +204,7 @@ result<posix_pty> posix_pty::spawn(const pty_spec& spec) {
     if (!arg0.empty()) argv[0] = arg0.data();
 
     std::vector<std::string> env_store;
-    for (char** e = environ; e && *e; ++e) {
+    for (char** e = environ; !spec.env_is_complete && e && *e; ++e) {
         const std::string_view kv{*e};
         const auto eq = kv.find('=');
         bool replaced = false;
