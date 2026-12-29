@@ -281,11 +281,17 @@ result<std::uint64_t> start_detached(const process_spec& spec) {
     return static_cast<std::uint64_t>(pi.dwProcessId);
 }
 
-result<exit_status> reap_child(std::uint64_t) {
-    return std::unexpected(error::make(std::errc::not_supported, "reap_child: Windows has no children to reap"));
+namespace {
+std::unexpected<error> no_children() {
+    return std::unexpected(error::make(std::errc::not_supported, "Windows has no child known by its id"));
 }
-
-void hang_up(std::uint64_t) noexcept {}
+}  // namespace
+result<std::uint64_t> start_child(const process_spec&, const given_streams&) { return no_children(); }
+result<std::uint64_t> start_copy(const std::function<int()>&) { return no_children(); }
+result<exit_status>   reap_child(std::uint64_t) { return no_children(); }
+result<exit_status>   wait_child(std::uint64_t) { return no_children(); }
+result<exit_status>   end_child(std::uint64_t) { return no_children(); }
+void                  signal_child(std::uint64_t, child_signal, stop_scope) noexcept {}
 
 result<windows_process> windows_process::spawn(const process_spec& spec) {
     if (spec.argv.empty())

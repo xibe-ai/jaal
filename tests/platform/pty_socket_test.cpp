@@ -266,7 +266,7 @@ int exit_test() {
     auto h = pf::native_pty::spawn(s);
     CHECK(h.has_value());
     CHECK(pf::reap_child(h->id()).error().code == std::errc::operation_would_block);
-    pf::hang_up(h->id());
+    pf::signal_child(h->id(), pf::child_signal::hang_up);
     st = pf::reap_child(h->id());
     for (int i = 0; i < 500 && !st; ++i) {
         ::usleep(10'000);
@@ -291,6 +291,49 @@ int exit_test() {
 
     s.argv = {"/nonexistent/jaal-shell"};
     CHECK(!pf::native_pty::spawn(s).has_value());
+
+    // start_child: one socket as its stdin and stdout, stderr apart; nothing
+    // else of ours reaches it, unless asked
+    {
+        auto io = pf::local_stream::pair();
+        auto er = pf::local_stream::pair();
+        CHECK(io.has_value() && er.has_value());
+        const int theirs = io->second.handle().get(), said = er->second.handle().get();
+        ::fcntl(theirs, F_SETFL, 0);
+        const int open_fd = ::open("/dev/null", O_RDONLY);   // not close-on-exec
+        CHECK(open_fd > 2);
+        const std::string held = "[ -e /dev/fd/" + std::to_string(open_fd) + " ]";
+        pf::process_spec c;
+        c.argv = {"/bin/sh", "-c", "read x; echo \"got $x\"; echo why >&2; " + held + " && exit 5; exit 4"};
+        auto id = pf::start_child(c, {.in = theirs, .out = theirs, .err = said});
+        CHECK(id.has_value());
+        io->second.close();
+        er->second.close();
+        char buf[32];
+        CHECK(io->first.write_all("hey\n", 4).has_value());
+        CHECK(io->first.read_blocking(buf, 8, 5000).value() == 8 && std::string(buf, 8) == "got hey\n");
+        CHECK(er->first.read_blocking(buf, 4, 5000).value() == 4 && std::string(buf, 4) == "why\n");
+        CHECK(pf::wait_child(*id).value().code == 4);
+        c.argv = {"/bin/sh", "-c", held + " && exit 5; exit 4"};
+        id     = pf::start_child(c, {.others_too = true});
+        CHECK(id.has_value() && pf::wait_child(*id).value().code == 5);
+        ::close(open_fd);
+        c.argv = {"/nonexistent/jaal-program"};
+        CHECK(pf::start_child(c, {}).error().code == std::errc::no_such_file_or_directory);
+        c.argv = {"/bin/sh", "-c", "sleep 30"};
+        id     = pf::start_child(c, {});
+        CHECK(id.has_value());
+        const auto end = pf::end_child(*id);
+        CHECK(end.has_value() && end->how == pf::exit_status::kind::signalled && end->code == SIGKILL);
+    }
+    // start_copy: it sees what was here, changes nothing here, says its code
+    {
+        int here = 6;
+        const auto id = pf::start_copy([&] { return ++here; });
+        CHECK(id.has_value() && pf::wait_child(*id).value().code == 7 && here == 6);
+        const auto thrown = pf::start_copy([]() -> int { throw 1; });
+        CHECK(thrown.has_value() && pf::wait_child(*thrown).value().code == 1);
+    }
     int left = 0;
     CHECK(::waitpid(-1, &left, WNOHANG) < 0 && errno == ECHILD);   // no child of ours is left
     return 0;

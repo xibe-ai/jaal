@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -716,21 +717,104 @@ result<std::uint64_t> start_detached(const process_spec& spec) {
     return static_cast<std::uint64_t>(said[0]);
 }
 
-result<exit_status> reap_child(std::uint64_t id) {
+result<std::uint64_t> start_child(const process_spec& spec, const given_streams& streams) {
+    if (spec.argv.empty() || spec.argv[0].empty())
+        return std::unexpected(error::make(std::errc::invalid_argument, "start_child: no program"));
+    exec_image image{spec};
+    const char* cwd = spec.cwd.empty() ? nullptr : spec.cwd.c_str();
+    pipe_pair report;   // empty at its end: it runs; an errno: why it does not
+    if (!report.open(true)) return std::unexpected(error::from_errno(errno, "start_child: pipe"));
+    const ::pid_t pid = ::fork();
+    if (pid < 0) {
+        const int e = errno;
+        report.close_both();
+        return std::unexpected(error::from_errno(e, "start_child: fork"));
+    }
+    if (pid == 0) {
+        // ── child: async-signal-safe only from here ──────────────────────
+        const auto die = [&](int e) {
+            write_all(report.w, &e, sizeof e);
+            ::_exit(127);
+        };
+        if (spec.new_session) ::setsid();
+        if (cwd && ::chdir(cwd) != 0) die(errno);
+        const int       devnull  = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+        const stream_to to[3]    = {spec.stdin_from, spec.stdout_to, spec.stderr_to};
+        int             given[3] = {streams.in, streams.out, streams.err};
+        // One of them may be 0, 1 or 2 itself (a parent with those closed):
+        // out of the way first, or putting one in place overwrites another.
+        for (int& fd : given)
+            if (fd >= 0 && fd <= 2 && (fd = ::fcntl(fd, F_DUPFD_CLOEXEC, 3)) < 0) die(errno);
+        for (int k = 0; k < 3; ++k) {
+            const int from = given[k] >= 0 ? given[k] : to[k] != stream_to::inherit ? devnull : -1;
+            if (from >= 0 && ::dup2(from, k) < 0) die(errno);
+        }
+        clean_signals();
+        if (!streams.others_too) close_fds_above_stderr(report.w, -1);
+        image.run();
+        die(errno);
+    }
+    report.close_write();
+    int     e = 0;
+    ssize_t n;
+    do n = ::read(report.r, &e, sizeof e);
+    while (n < 0 && errno == EINTR);
+    report.close_both();
+    if (n == static_cast<ssize_t>(sizeof e)) {
+        (void)wait_child(static_cast<std::uint64_t>(pid));   // it has left already
+        return std::unexpected(error::from_errno(e, "start_child: exec"));
+    }
+    return static_cast<std::uint64_t>(pid);
+}
+
+result<std::uint64_t> start_copy(const std::function<int()>& body) {
+    std::fflush(nullptr);   // what is buffered is written once, by this one
+    const ::pid_t pid = ::fork();
+    if (pid < 0) return std::unexpected(error::from_errno(errno, "start_copy: fork"));
+    if (pid == 0) {
+        int code = 1;
+        try {
+            code = body();
+        } catch (...) {   // (nobody above it in this copy may run)
+        }
+        ::_exit(code);
+    }
+    return static_cast<std::uint64_t>(pid);
+}
+
+namespace {
+result<exit_status> child_end(std::uint64_t id, int flags) {
     const auto pid = static_cast<::pid_t>(id);
     if (pid <= 0) return std::unexpected(error::make(std::errc::no_child_process, "reap_child"));   // (0, -1: any child)
     int st = 0;
     ::pid_t r;
-    do r = ::waitpid(pid, &st, WNOHANG);
+    do r = ::waitpid(pid, &st, flags);
     while (r < 0 && errno == EINTR);
     if (r < 0) return std::unexpected(error::from_errno(errno, "reap_child: waitpid"));
     if (r == 0) return std::unexpected(error::make(std::errc::operation_would_block, "reap_child"));
     if (WIFSIGNALED(st)) return exit_status{exit_status::kind::signalled, WTERMSIG(st)};
     return exit_status{exit_status::kind::exited, WEXITSTATUS(st)};
 }
+}  // namespace
 
-void hang_up(std::uint64_t id) noexcept {
-    if (const auto pid = static_cast<::pid_t>(id); pid > 0) (void)::kill(pid, SIGHUP);
+result<exit_status> reap_child(std::uint64_t id) { return child_end(id, WNOHANG); }
+result<exit_status> wait_child(std::uint64_t id) { return child_end(id, 0); }
+result<exit_status> end_child(std::uint64_t id) {
+    signal_child(id, child_signal::kill);
+    return wait_child(id);
+}
+
+void signal_child(std::uint64_t id, child_signal what, stop_scope scope) noexcept {
+    const auto pid = static_cast<::pid_t>(id);
+    if (pid <= 1) return;   // (-1: everyone; 0: our own group)
+    int sig = SIGKILL;
+    switch (what) {
+        case child_signal::hang_up:   sig = SIGHUP; break;
+        case child_signal::go_on:     sig = SIGCONT; break;
+        case child_signal::terminate: sig = SIGTERM; break;
+        case child_signal::kill:      break;
+    }
+    (void)::kill(scope == stop_scope::tree ? -pid : pid, sig);
 }
 
 bool posix_process::tree_is_exact() const noexcept { return false; }

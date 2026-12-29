@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -214,15 +215,46 @@ concept Process =
 [[nodiscard]] result<std::uint64_t> start_detached(const process_spec& spec);
 
 // ── a child known by its id alone ─────────────────────────────────────
+//
+// A program that execs in place (a server upgrading under its sessions) keeps
+// its children and loses every object that stood for them. These name a child
+// by the one thing that survives, its id. Nothing here reaps behind the
+// caller's back, so until reap_child has said how it ended the id is nobody
+// else's; after that it must not be used. Everyone else wants Process.
+// POSIX: on Windows the starts and reaps are not_supported, the signal nothing.
 
-/// How child `id` of this process ended, reaping it: a pty's (keeps_exit), or
-/// one started before an exec, whose object is gone and whose child it still
-/// is. Never waits: would_block while it runs; no_child_process when it is not
-/// ours or was reaped. not_supported on Windows, which has no such children.
+/// The child's standard streams, as handles the caller has (and keeps: close
+/// them after). An invalid one is as the spec says, `pipe` meaning null.
+struct given_streams {
+    native_handle in = invalid_handle, out = invalid_handle, err = invalid_handle;
+    /// Every handle that is not close-on-exec reaches the child too, by its
+    /// own number. Without it only the three do.
+    bool others_too = false;
+};
+/// Start `spec` on them. An error when it could not be run.
+[[nodiscard]] result<std::uint64_t> start_child(const process_spec& spec, const given_streams& streams);
+
+/// A COPY of this process as it stands runs `body` and exits with what it
+/// returns: a snapshot written out while the original goes on. No destructor
+/// and no atexit of the copy runs. Of this process's threads only the calling
+/// one is in it: `body` must want nothing another could hold (a lock).
+[[nodiscard]] result<std::uint64_t> start_copy(const std::function<int()>& body);
+
+/// How child `id` ended, reaping it. Never waits: would_block while it runs;
+/// no_child_process when it is not ours or was reaped.
 [[nodiscard]] result<exit_status> reap_child(std::uint64_t id);
+/// The same, waiting for its end.
+[[nodiscard]] result<exit_status> wait_child(std::uint64_t id);
+/// Kill it and wait for its end.
+result<exit_status> end_child(std::uint64_t id);
 
-/// Tell child `id` its terminal is gone (SIGHUP). Only for one not reaped yet:
-/// until then its id is nobody else's. Nothing on Windows.
-void hang_up(std::uint64_t id) noexcept;
+enum class child_signal : std::uint8_t {
+    hang_up,     ///< its terminal is gone (SIGHUP)
+    go_on,       ///< run, if it was stopped (SIGCONT)
+    terminate,   ///< please end (SIGTERM)
+    kill,        ///< end (SIGKILL)
+};
+/// `tree`: the process group `id` leads.
+void signal_child(std::uint64_t id, child_signal what, stop_scope scope = stop_scope::leader) noexcept;
 
 }  // namespace jaal::platform
