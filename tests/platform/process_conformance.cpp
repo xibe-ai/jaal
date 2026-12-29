@@ -32,6 +32,7 @@
 #include <jaal/meta/target.hpp>
 #include <jaal/platform/concepts.hpp>
 #include <jaal/platform/process.hpp>
+#include <jaal/platform/session.hpp>
 #if !JAAL_OS_WINDOWS
 #  include <jaal/platform/sim/process.hpp>
 #endif
@@ -659,6 +660,57 @@ int main() {
         }
         ::kill(-pid, SIGKILL);
         ::waitpid(pid, &st, 0);
+    }
+
+    // start_detached: it runs, with our env layered on, and is not our child;
+    // a program that is not there is an error, not a silent nothing.
+    {
+        const std::string at = "/tmp/jaal-detached-" + std::to_string(::getpid());
+        pf::process_spec s;
+        s.argv = {"/bin/sh", "-c", "printf \"$JAAL_T_ENV\" > " + at + ".part && mv " + at + ".part " + at};
+        s.env  = {{"JAAL_T_ENV", "detached"}};
+        const auto pid = pf::start_detached(s);
+        std::string got;
+        for (int i = 0; i < 400 && got.empty(); ++i) {
+            if (const int fd = ::open(at.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+                char buf[64];
+                const auto n = ::read(fd, buf, sizeof buf);
+                ::close(fd);
+                if (n > 0) got.assign(buf, static_cast<std::size_t>(n));
+            }
+            if (got.empty()) ::usleep(5000);
+        }
+        ::unlink(at.c_str());
+        int st = 0;
+        const bool not_ours = pid && ::waitpid(static_cast<::pid_t>(*pid), &st, WNOHANG) < 0 && errno == ECHILD;
+        s.argv = {"/nonexistent/jaal-program"};
+        const auto none = pf::start_detached(s);
+        if (!pid || got != "detached" || !not_ours || none || none.error().code != std::errc::no_such_file_or_directory) {
+            std::fprintf(stderr, "process conformance[posix_process]: start_detached (started=%d said=\"%s\" not ours=%d missing refused=%d)\n",
+                         int(bool(pid)), got.c_str(), int(not_ours), int(!none));
+            r |= 1;
+        } else {
+            std::puts("process conformance[posix_process]: a detached program runs, is nobody's child, and a missing one is an error");
+        }
+    }
+
+    // write_some_to a pipe nobody reads: broken_pipe, and no SIGPIPE, though
+    // this program leaves that signal at its default (it would end us here).
+    {
+        int fds[2];
+        const bool made = ::pipe(fds) == 0;
+        if (made) ::close(fds[0]);
+        const auto n = pf::write_some_to(pf::borrowed_handle{fds[1]}, "x", 1);
+        if (made) ::close(fds[1]);
+        sigset_t pending;
+        sigemptyset(&pending);
+        ::sigpending(&pending);
+        if (!made || n || n.error().code != std::errc::broken_pipe || sigismember(&pending, SIGPIPE) == 1) {
+            std::fputs("process conformance[posix_process]: a write nobody reads was not broken_pipe\n", stderr);
+            r |= 1;
+        } else {
+            std::puts("process conformance[posix_process]: a write nobody reads is broken_pipe, not a signal");
+        }
     }
 
     // spec.env layers on the parent's environment: a name it sets REPLACES

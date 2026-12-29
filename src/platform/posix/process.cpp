@@ -222,6 +222,68 @@ void quiet_write(int fd) {
     return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN);
 }
 
+/// A spec's argv and environment as exec wants them, built BEFORE fork: the
+/// child cannot allocate. Mutable copies rather than casting away const on
+/// the caller's strings -- execvp takes char* for historical reasons, not
+/// because it writes.
+class exec_image {
+public:
+    explicit exec_image(const process_spec& spec) : args_(spec.argv) {
+        argv_.reserve(args_.size() + 1);
+        for (auto& a : args_) argv_.push_back(a.data());
+        argv_.push_back(nullptr);
+        if (spec.env.empty() && !spec.env_is_complete) return;   // ours, as it is
+        // spec.env layers on top: a name it sets REPLACES the parent's. Both
+        // in the block would leave it to the child which one it reads
+        // (getenv takes the first -- the parent's -- most shells the last).
+        if (!spec.env_is_complete)
+            for (char** e = environ; e && *e; ++e) {
+                const std::string_view kv{*e};
+                const std::string_view name = kv.substr(0, kv.find('='));
+                bool set = false;
+                for (const auto& [k, v] : spec.env) set = set || k == name;
+                if (!set) vars_.emplace_back(kv);
+            }
+        for (const auto& [k, v] : spec.env) vars_.push_back(k + "=" + v);
+        envp_.reserve(vars_.size() + 1);
+        for (auto& e : vars_) envp_.push_back(e.data());
+        envp_.push_back(nullptr);
+    }
+    exec_image(const exec_image&)            = delete;
+    exec_image& operator=(const exec_image&) = delete;
+
+    /// In the forked child: become it. Returns only on failure (errno says).
+    void run() noexcept {
+        if (envp_.empty()) { ::execvp(argv_[0], argv_.data()); return; }
+#if JAAL_OS_LINUX
+        ::execvpe(argv_[0], argv_.data(), envp_.data());
+#else
+        // No execvpe off glibc. Swapping environ is a single pointer
+        // store -- async-signal-safe -- and execvp both searches PATH
+        // and hands the new environment to the program. PATH lookup
+        // then uses the child's PATH, same as execvpe on glibc.
+        environ = envp_.data();
+        ::execvp(argv_[0], argv_.data());
+#endif
+    }
+
+private:
+    std::vector<std::string> args_, vars_;
+    std::vector<char*>       argv_, envp_;
+};
+
+/// In the forked child: every signal at its default and none blocked. exec
+/// keeps SIG_IGN and the blocked set, and a host's threads routinely block or
+/// ignore signals (SIGPIPE, SIGINT while a foreground command runs).
+/// Inheriting them makes a child that Ctrl-C cannot stop, or one that writes
+/// into a closed pipe forever instead of dying.
+void clean_signals() noexcept {
+    default_every_signal();
+    sigset_t none;
+    sigemptyset(&none);
+    ::sigprocmask(SIG_SETMASK, &none, nullptr);
+}
+
 /// Write all of `n` bytes, retrying EINTR. Async-signal-safe: no allocation,
 /// no stdio.
 void write_all(int fd, const void* buf, std::size_t n) {
@@ -381,35 +443,7 @@ result<posix_process> posix_process::spawn(const process_spec& spec) {
         return std::unexpected(error::from_errno(errno, "posix_process: pipe"));
 
 
-    // Build argv/envp BEFORE fork: the child cannot allocate. Mutable
-    // copies rather than casting away const on the caller's strings --
-    // execvp takes char* for historical reasons, not because it writes.
-    std::vector<std::string> argv_store(spec.argv.begin(), spec.argv.end());
-    std::vector<char*> argv;
-    argv.reserve(argv_store.size() + 1);
-    for (auto& a : argv_store) argv.push_back(a.data());
-    argv.push_back(nullptr);
-
-    std::vector<std::string> env_store;
-    std::vector<char*>       envp;
-    if (!spec.env.empty() || spec.env_is_complete) {
-        // spec.env layers on top: a name it sets REPLACES the parent's. Both
-        // in the block would leave it to the child which one it reads
-        // (getenv takes the first -- the parent's -- most shells the last).
-        if (!spec.env_is_complete)
-            for (char** e = environ; e && *e; ++e) {
-                const std::string_view kv{*e};
-                const std::string_view name = kv.substr(0, kv.find('='));
-                bool set = false;
-                for (const auto& [k, v] : spec.env) set = set || k == name;
-                if (!set) env_store.emplace_back(kv);
-            }
-        for (const auto& [k, v] : spec.env) env_store.push_back(k + "=" + v);
-        envp.reserve(env_store.size() + 1);
-        for (auto& e : env_store) envp.push_back(e.data());
-        envp.push_back(nullptr);
-    }
-
+    exec_image image{spec};
     const char* cwd = spec.cwd.empty() ? nullptr : spec.cwd.c_str();
 
     const ::pid_t pid = ::fork();
@@ -443,17 +477,7 @@ result<posix_process> posix_process::spawn(const process_spec& spec) {
         else if (spec.stderr_to == stream_to::null && devnull >= 0)
                                            { ::dup2(devnull, 2); }
 
-        // Default every signal and clear the mask. exec keeps SIG_IGN and the
-        // blocked set, and a host's threads routinely block or ignore signals
-        // (SIGPIPE, SIGINT while a foreground command runs). Inheriting them
-        // makes a child that Ctrl-C cannot stop, or one that writes into a
-        // closed pipe forever instead of dying.
-        default_every_signal();
-        {
-            sigset_t none;
-            sigemptyset(&none);
-            ::sigprocmask(SIG_SETMASK, &none, nullptr);
-        }
+        clean_signals();
 
         // Close everything above stderr. A descriptor the parent opened
         // without O_CLOEXEC (a log, a credential store, another library's
@@ -463,19 +487,7 @@ result<posix_process> posix_process::spawn(const process_spec& spec) {
             close_fds_above_stderr(report.w, -1);
         }
 
-        if (envp.empty()) ::execvp(argv[0], argv.data());
-        else {
-#if JAAL_OS_LINUX
-            ::execvpe(argv[0], argv.data(), envp.data());
-#else
-            // No execvpe off glibc. Swapping environ is a single pointer
-            // store -- async-signal-safe -- and execvp both searches PATH
-            // and hands the new environment to the program. PATH lookup
-            // then uses the child's PATH, same as execvpe on glibc.
-            environ = envp.data();
-            ::execvp(argv[0], argv.data());
-#endif
-        }
+        image.run();
         die(errno);
     }
 
@@ -642,6 +654,66 @@ result<exit_status> posix_process::reap() {
     p_->reaped = true;
     p_->reaped_by_us();
     return p_->status;
+}
+
+result<std::uint64_t> start_detached(const process_spec& spec) {
+    if (spec.argv.empty() || spec.argv[0].empty())
+        return std::unexpected(error::make(std::errc::invalid_argument, "start_detached: no program"));
+    exec_image image{spec};
+    const char* cwd = spec.cwd.empty() ? nullptr : spec.cwd.c_str();
+    // What the child says before it is the program: its pid, then the errno
+    // that stopped it. The exec closes the pipe: the pid alone means it runs.
+    pipe_pair report;
+    if (!report.open(true)) return std::unexpected(error::from_errno(errno, "start_detached: pipe"));
+    const ::pid_t mid = ::fork();
+    if (mid < 0) {
+        const int e = errno;
+        report.close_both();
+        return std::unexpected(error::from_errno(e, "start_detached: fork"));
+    }
+    if (mid == 0) {
+        // ── child: async-signal-safe only from here ──────────────────────
+        ::setsid();
+        const ::pid_t child = ::fork();
+        if (child != 0) {   // between: gone at once, so init adopts the program
+            if (child < 0) {
+                const int said[2] = {-1, errno};
+                write_all(report.w, said, sizeof said);
+            }
+            ::_exit(0);
+        }
+        const int me = static_cast<int>(::getpid());
+        write_all(report.w, &me, sizeof me);
+        const auto die = [&](int e) {
+            write_all(report.w, &e, sizeof e);
+            ::_exit(127);
+        };
+        if (cwd && ::chdir(cwd) != 0) die(errno);
+        const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+        const stream_to to[3] = {spec.stdin_from, spec.stdout_to, spec.stderr_to};
+        for (int k = 0; k < 3; ++k)
+            if (to[k] != stream_to::inherit && devnull >= 0) ::dup2(devnull, k);
+        clean_signals();
+        close_fds_above_stderr(report.w, -1);
+        image.run();
+        die(errno);
+    }
+    report.close_write();
+    int st = 0;
+    while (::waitpid(mid, &st, 0) < 0 && errno == EINTR) {}   // it leaves at once
+    int         said[2] = {-1, 0};   // pid, errno
+    std::size_t got     = 0;
+    while (got < sizeof said) {
+        const auto n = ::read(report.r, reinterpret_cast<char*>(said) + got, sizeof said - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += static_cast<std::size_t>(n);
+    }
+    report.close_both();
+    if (got == sizeof said) return std::unexpected(error::from_errno(said[1], "start_detached: exec"));
+    if (got < sizeof said[0] || said[0] <= 0)
+        return std::unexpected(error::make(std::errc::resource_unavailable_try_again, "start_detached: fork"));
+    return static_cast<std::uint64_t>(said[0]);
 }
 
 bool posix_process::tree_is_exact() const noexcept { return false; }

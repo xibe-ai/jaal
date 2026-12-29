@@ -229,6 +229,58 @@ result<windows_process> windows_process::adopt(adopted_child a) {
     return self;
 }
 
+result<std::uint64_t> start_detached(const process_spec& spec) {
+    if (spec.argv.empty() || spec.argv[0].empty())
+        return std::unexpected(error::make(std::errc::invalid_argument, "start_detached: no program"));
+    auto nul_in  = open_nul(false);
+    auto nul_out = open_nul(true);
+    if (!nul_in) return std::unexpected(nul_in.error());
+    if (!nul_out) return std::unexpected(nul_out.error());
+    using src = child_handles::source;
+    const auto pick = [](stream_to to, const owned_handle& nul, DWORD ours) {
+        return to == stream_to::inherit ? src{::GetStdHandle(ours), false}
+                                        : src{static_cast<HANDLE>(nul.get()), true};
+    };
+    child_handles std_h;
+    if (auto r = std_h.init(pick(spec.stdin_from, *nul_in, STD_INPUT_HANDLE),
+                            pick(spec.stdout_to, *nul_out, STD_OUTPUT_HANDLE),
+                            pick(spec.stderr_to, *nul_out, STD_ERROR_HANDLE)); !r)
+        return std::unexpected(r.error());
+
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb         = sizeof(si);
+    si.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput  = std_h.in();
+    si.StartupInfo.hStdOutput = std_h.out();
+    si.StartupInfo.hStdError  = std_h.err();
+    si.lpAttributeList        = std_h.list();
+
+    std::string line = spec.windows_command_line;
+    if (line.empty()) line = cmd_form_command_line(spec.argv);
+    if (line.empty()) line = join_command_line(spec.argv);
+    const std::wstring   cmd = widen(line);
+    std::vector<wchar_t> env = env_block(spec);
+    const std::wstring   cwd = widen(spec.cwd);
+    const DWORD flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
+                      | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    PROCESS_INFORMATION pi{};
+    const auto create = [&](DWORD more) {
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end());   // CreateProcessW writes into it
+        buf.push_back(L'\0');
+        return ::CreateProcessW(nullptr, buf.data(), nullptr, nullptr, std_h.inherit() ? TRUE : FALSE,
+                                flags | more, env.empty() ? nullptr : env.data(),
+                                cwd.empty() ? nullptr : cwd.c_str(), &si.StartupInfo, &pi) != FALSE;
+    };
+    // Out of our job, so it does not end with it; a job that forbids leaving
+    // refuses the whole call, and then it starts inside.
+    if (!create(CREATE_BREAKAWAY_FROM_JOB)
+        && (::GetLastError() != ERROR_ACCESS_DENIED || !create(0)))
+        return std::unexpected(win_error("CreateProcessW"));
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    return static_cast<std::uint64_t>(pi.dwProcessId);
+}
+
 result<windows_process> windows_process::spawn(const process_spec& spec) {
     if (spec.argv.empty())
         return std::unexpected(error::make(std::errc::invalid_argument,

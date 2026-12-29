@@ -200,4 +200,17 @@ concept Process =
         { cp.id() } noexcept -> std::same_as<std::uint64_t>;
     };
 
+// ── one that is nobody's ────────────────────────────────────────────────
+
+/// Start `spec` for good: not our child, so there is no exit to watch, no
+/// zombie, and nothing of ours ends it (a link's browser, a notification, a
+/// daemon). argv[0] is looked up on PATH; env and cwd as in spawn(), its
+/// umask ours. A `pipe` stream is null here: nobody holds the other end.
+///   POSIX     a double fork in a session of its own: init reaps it. None of
+///             our descriptors reach it, and its signals start clean.
+///   Windows   no console, a process group of its own, out of our job (where
+///             that job lets it go).
+/// Its pid, once it runs; an error when it could not be started at all.
+[[nodiscard]] result<std::uint64_t> start_detached(const process_spec& spec);
+
 }  // namespace jaal::platform

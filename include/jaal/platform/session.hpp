@@ -106,7 +106,8 @@ void log_crashes(const char* who) noexcept;
 // ── plain I/O on a handle the reactor watches ───────────────────────────────
 
 /// Write what fits without waiting (a pipe, a tty, a pty's input). Bytes
-/// written; would_block when full; broken_pipe when the reader is gone.
+/// written; would_block when full; broken_pipe when the reader is gone
+/// (never a SIGPIPE, whatever the program does with that signal).
 /// (Puts the handle in non-blocking mode on POSIX.)
 [[nodiscard]] result<std::size_t> write_some_to(borrowed_handle h, const char* buf, std::size_t len);
 /// Read what's there without waiting: would_block when nothing is, 0 at EOF.

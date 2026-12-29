@@ -295,11 +295,48 @@ void log_crashes(const char* who) noexcept {
     for (const int s : kFatal) std::signal(s, crashed);
 }
 
+namespace {
+
+/// write(2) whose reader may be gone: EPIPE, never a SIGPIPE that ends the
+/// program. send(MSG_NOSIGNAL) is a socket's alone; here the fd may be a pipe
+/// (a child's stdin), and a library may not ignore the signal for everyone.
+ssize_t write_unsignalled(int fd, const char* buf, std::size_t len) noexcept {
+#ifdef F_SETNOSIGPIPE
+    // macOS sends it to the process, not the thread: blocking it here would
+    // leave it for another thread. The descriptor can say never instead.
+    (void)::fcntl(fd, F_SETNOSIGPIPE, 1);
+    return ::write(fd, buf, len);
+#else
+    // Sent to this thread: blocked for the write, and taken back if the write
+    // raised it. One that was pending before stays pending.
+    sigset_t pipe_only, before, pending;
+    sigemptyset(&pipe_only);
+    sigaddset(&pipe_only, SIGPIPE);
+    ::pthread_sigmask(SIG_BLOCK, &pipe_only, &before);
+    sigemptyset(&pending);
+    ::sigpending(&pending);
+    const bool    had = sigismember(&pending, SIGPIPE) == 1;
+    const ssize_t n   = ::write(fd, buf, len);
+    const int     e   = errno;
+    if (n < 0 && e == EPIPE && !had) {
+        sigemptyset(&pending);
+        ::sigpending(&pending);   // (not there when the program ignores it)
+        int sig = 0;
+        if (sigismember(&pending, SIGPIPE) == 1) (void)::sigwait(&pipe_only, &sig);
+    }
+    ::pthread_sigmask(SIG_SETMASK, &before, nullptr);
+    errno = e;
+    return n;
+#endif
+}
+
+}  // namespace
+
 result<std::size_t> write_some_to(borrowed_handle h, const char* buf, std::size_t len) {
     const int fd = h.get();
     if (const int fl = ::fcntl(fd, F_GETFL); fl >= 0 && !(fl & O_NONBLOCK)) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     for (;;) {
-        const ssize_t n = ::write(fd, buf, len);
+        const ssize_t n = write_unsignalled(fd, buf, len);
         if (n >= 0) return static_cast<std::size_t>(n);
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK)
