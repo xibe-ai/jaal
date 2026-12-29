@@ -304,7 +304,12 @@ ssize_t write_unsignalled(int fd, const char* buf, std::size_t len) noexcept {
 #ifdef F_SETNOSIGPIPE
     // macOS sends it to the process, not the thread: blocking it here would
     // leave it for another thread. The descriptor can say never instead.
-    (void)::fcntl(fd, F_SETNOSIGPIPE, 1);
+    // A socket whose other end has closed takes no options any more (EINVAL):
+    // the write would raise it, so say what the write would have said.
+    if (::fcntl(fd, F_SETNOSIGPIPE, 1) != 0 && errno == EINVAL) {
+        errno = EPIPE;
+        return -1;
+    }
     return ::write(fd, buf, len);
 #else
     // Sent to this thread: blocked for the write, and taken back if the write
