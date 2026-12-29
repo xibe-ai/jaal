@@ -7,13 +7,32 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
 namespace k = jaal::kernel;
 
 struct M { int v; };
+
+// A message whose end does something: it calls back into the mailbox that
+// dropped it, as a handle that reports its own close would.
+struct Loud {
+    static inline std::function<void()> at_end;
+    int  v    = 0;
+    bool live = true;
+    explicit Loud(int n) : v(n) {}
+    Loud(Loud&& o) noexcept : v(o.v), live(std::exchange(o.live, false)) {}
+    Loud& operator=(Loud&& o) noexcept {
+        if (this != &o) { end(); v = o.v; live = std::exchange(o.live, false); }
+        return *this;
+    }
+    ~Loud() { end(); }
+    void end() noexcept { if (std::exchange(live, false) && at_end) at_end(); }
+};
+template <> inline constexpr bool jaal::sendable_opt_in<Loud> = true;
 
 namespace {
 
@@ -133,6 +152,48 @@ int unbounded_is_default() {
     return 0;
 }
 
+// A message is never destroyed under the mailbox's lock: its destructor may
+// ask the same mailbox something, or need a lock some sender holds.
+int dropped_messages_end_unlocked() {
+    int ended = 0;
+    const auto listen = [&ended](auto& in) { Loud::at_end = [&] { (void)in.size(); ++ended; }; };
+    struct Quiet { ~Quiet() { Loud::at_end = {}; } } quiet;
+    {
+        k::inbox<Loud> in({}, opts(2, k::overflow::drop_oldest));
+        listen(in);
+        for (int i = 0; i < 7; ++i) if (!in.post(Loud{i})) return 801;
+        std::vector<Loud> out;
+        in.drain(out);
+        if (out.size() != 2 || out[0].v != 5 || out[1].v != 6) return 802;   // the last two, in order
+        if (ended != 5) return 803;                                          // each evicted one ended once
+        Loud::at_end = {};
+    }
+    {
+        k::inbox<Loud> in;
+        const auto origin = in.open_origin();
+        auto tagged = in.sink_from(origin);
+        if (!tagged.sink.send(Loud{1}) || !in.post(Loud{2}) || !tagged.sink.send(Loud{3})) return 811;
+        in.retire(origin);
+        ended = 0;
+        listen(in);
+        std::vector<Loud> out;
+        in.drain(out);
+        if (out.size() != 1 || out[0].v != 2) return 812;
+        if (ended != 2 || in.stats().retired != 2) return 813;
+        Loud::at_end = {};
+    }
+    {
+        k::inbox<Loud> in;
+        if (!in.post(Loud{1}) || !in.post(Loud{2})) return 821;
+        ended = 0;
+        listen(in);
+        in.close();
+        if (ended != 2 || in.size() != 0) return 822;
+        Loud::at_end = {};
+    }
+    return 0;
+}
+
 // The cross-thread version of loop_thread_never_blocks. The loop opens a
 // scope and joins a helper; the helper sends to the loop's FULL blocking
 // mailbox. Only the loop can drain it, and the loop is waiting on the
@@ -173,7 +234,7 @@ int main() {
     });
     int (*const checks[])() = {drop_newest, drop_oldest, block_backpressure,
                                close_releases_blocked_sender, retire_releases_blocked_sender, loop_thread_never_blocks,
-                               unbounded_is_default};
+                               unbounded_is_default, dropped_messages_end_unlocked};
     for (auto f : checks)
         if (int r = f()) {
             std::fprintf(stderr, "mailbox_bound_test: check %d failed\n", r);

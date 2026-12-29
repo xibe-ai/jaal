@@ -116,6 +116,10 @@ public:
     /// message from an origin already retired is refused here too, which
     /// saves queueing it only to drop it at drain.
     bool post_from(origin_id from, Msg m) {
+        // Evicted messages. Before the lock, so they end after it: a message's
+        // destructor may ask this mailbox something, or need a lock a sender
+        // holds. (`m`, when refused, outlives the lock too.)
+        std::vector<entry> evicted;
         std::unique_lock lk(m_);
         if (closed_) return false;
         if (from != 0 && is_retired(from)) return false;
@@ -130,7 +134,11 @@ public:
                     // forever: compacting once it reaches capacity keeps the
                     // buffer under 2x capacity at amortised O(1).
                     if (head_ >= opt_.capacity) {
-                        q_.erase(q_.begin(), q_.begin() + static_cast<std::ptrdiff_t>(head_));
+                        std::vector<entry> kept;
+                        kept.reserve(q_.size());
+                        for (std::size_t i = head_; i < q_.size(); ++i) kept.push_back(std::move(q_[i]));
+                        evicted.swap(q_);
+                        q_.swap(kept);
                         head_ = 0;
                     }
                     ++stats_.dropped;
@@ -196,6 +204,7 @@ public:
     void drain_tagged(std::vector<entry>& out) {
         out.clear();
         if (!nonempty_.load(std::memory_order_acquire)) return;
+        std::size_t evicted = 0;
         {
             // Swap the whole buffer: O(1) under the lock however much is
             // queued, and `out`'s capacity comes back as the next buffer,
@@ -204,20 +213,23 @@ public:
             nonempty_.store(false, std::memory_order_relaxed);
             if (live_count() == 0) return;
             q_.swap(out);
-            // drop_oldest evicted a prefix: it's dead weight in `out`.
-            if (const auto h = std::exchange(head_, 0); h != 0)
-                out.erase(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(h));
-            // Retired origins. Other threads only read live_ (under m_), but
-            // the check is cheap and keeping it here keeps it obviously right.
-            if (last_origin_ != 0) {
-                const auto before = out.size();
-                std::erase_if(out, [&](const entry& e) {
-                    return e.from != 0 && is_retired(e.from);
-                });
-                stats_.retired += before - out.size();
-            }
+            evicted = std::exchange(head_, 0);
         }
         if (opt_.capacity != 0) room_.notify_all();   // blocked senders: go
+        // What is dropped ends here, outside the lock (see post_from).
+        // drop_oldest evicted a prefix: it's dead weight in `out`.
+        if (evicted != 0) out.erase(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(evicted));
+        // Retired origins. Read without the lock: only this thread, the
+        // loop's, ever changes live_ and last_origin_.
+        if (last_origin_ != 0) {
+            const auto gone = std::erase_if(out, [&](const entry& e) {
+                return e.from != 0 && is_retired(e.from);
+            });
+            if (gone != 0) {
+                std::lock_guard lk(m_);
+                stats_.retired += gone;
+            }
+        }
     }
 
     /// Lock-free "might there be something to drain?" for the loop's idle
@@ -273,10 +285,11 @@ public:
     /// Refuse further posts and release every blocked sender with `false`.
     /// Called by the kernel during shutdown, on the loop thread.
     void close() {
+        std::vector<entry> dropped;   // ends after the lock (see post_from)
         {
             std::lock_guard lk(m_);
             closed_ = true;
-            q_.clear();
+            dropped.swap(q_);
             head_ = 0;
             live_.clear();
             nonempty_.store(false, std::memory_order_relaxed);
@@ -316,7 +329,8 @@ private:
     std::size_t live_count() const noexcept { return q_.size() - head_; }
 
     // Origins are handed out in increasing order and never reused, so
-    // "retired" is "issued, and not in live_". Called with m_ held.
+    // "retired" is "issued, and not in live_". Called with m_ held, or on the
+    // loop thread.
     bool is_retired(origin_id id) const noexcept {
         return id <= last_origin_ && !live_.contains(id);
     }

@@ -30,6 +30,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <stop_token>
 #include <thread>
 
 namespace {
@@ -138,6 +140,34 @@ void clean_shutdown_reports_zero(const jaal::unlocked& cap) {
     check(f->ran.load() == 1, "the task ran exactly once");
 }
 
+// ── 4. a stop callback may use the pool ─────────────────────────────────
+// request_stop() runs the callbacks on the thread that asks. shutdown() used
+// to ask with the pool's lock held, so one that posted waited for itself.
+void stop_callback_may_use_the_pool(const jaal::unlocked& cap) {
+    std::printf("--- a stop callback posts to the pool that is stopping ---\n");
+    std::jthread watchdog([](std::stop_token st) {
+        for (int i = 0; i < 100 && !st.stop_requested(); ++i) std::this_thread::sleep_for(100ms);
+        if (!st.stop_requested()) {
+            std::fprintf(stderr, "pool_isolated_wait_test: shutdown() deadlocked in a stop callback\n");
+            std::_Exit(3);
+        }
+    });
+    auto f = flags_t::make();
+    auto p = jaal::co_owned<jaal::kernel::pool>::make(1u);
+    p->post_isolated([](std::stop_token st, flags_t job, jaal::co_owned<jaal::kernel::pool> own) {
+        std::stop_callback on_stop(st, [&] {
+            own->post([](std::stop_token, flags_t late) { late->release.store(true); }, job);
+            job->ran.fetch_add(1);
+        });
+        job->inside.store(true, std::memory_order_release);
+        while (!st.stop_requested()) std::this_thread::sleep_for(1ms);
+    }, f, p);
+    while (!f->inside.load(std::memory_order_acquire)) std::this_thread::sleep_for(200us);
+    check(p->shutdown(cap, 2s) == 0, "shutdown() returned with every task out");
+    check(f->ran.load() == 1, "the callback ran to its end");
+    check(!f->release.load(), "what it posted was refused: the pool is stopping");
+}
+
 }  // namespace
 
 int main() {
@@ -146,6 +176,7 @@ int main() {
         waits_for_busy_isolated(cap);
         abandons_wedged_isolated(cap);
         clean_shutdown_reports_zero(cap);
+        stop_callback_may_use_the_pool(cap);
         if (failures) {
             std::printf("FAILED (%d)\n", failures);
             return 1;

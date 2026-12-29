@@ -446,11 +446,14 @@ private:
             } else {
                 c_->stopping = true;
                 dropped.swap(c_->queue);     // destroyed below, outside the lock
-                c_->isolated_stop.request_stop();
                 workers.swap(workers_);
                 c_->to_exit = workers.size();
             }
         }
+        // Outside the lock: stop callbacks run synchronously here, and one
+        // that posts to this pool (or waits for a lock a poster holds) would
+        // deadlock on m. A second caller's request does nothing.
+        c_->isolated_stop.request_stop();
         dropped.clear();
         for (auto& w : workers) w.request_stop();
         c_->cv.notify_all();
