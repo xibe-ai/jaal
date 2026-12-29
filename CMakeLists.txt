@@ -88,6 +88,7 @@ if(JAAL_PLATFORM_WINDOWS)
          src/platform/windows/process.cpp
          src/platform/windows/pty.cpp
          src/platform/windows/local_socket.cpp
+         src/platform/windows/wait_once.cpp
          src/platform/windows/session.cpp)
 elseif(JAAL_PLATFORM_POSIX)
     list(APPEND JAAL_PLATFORM_SOURCES
@@ -98,6 +99,7 @@ elseif(JAAL_PLATFORM_POSIX)
          src/platform/posix/process.cpp
          src/platform/posix/pty.cpp
          src/platform/posix/local_socket.cpp
+         src/platform/posix/wait_once.cpp
          src/platform/posix/session.cpp
          src/platform/posix/file_lock.cpp
          src/platform/sim/process.cpp

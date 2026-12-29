@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -56,10 +57,20 @@ class socket_handle {
     native_handle h_ = invalid_handle;
 };
 
+/// Who is at the other end, as the OS says it (never the peer's own word).
+struct peer_identity {
+    std::uint64_t process   = 0;       ///< its pid when it connected; 0: not said here
+    bool          same_user = false;   ///< it runs as the user this program runs as
+};
+
 class local_stream {
   public:
     local_stream() = default;
     explicit local_stream(socket_handle h) noexcept : h_(std::move(h)) {}
+
+    /// A connected socket taken over (across an exec, or handed to us): made
+    /// non-blocking, close-on-exec and SIGPIPE-free.
+    [[nodiscard]] static local_stream adopt(native_handle h) noexcept;
 
     /// Connect to the listener at `path`. Blocking (a local connect is
     /// immediate or refused); the stream is non-blocking afterwards.
@@ -80,7 +91,17 @@ class local_stream {
     [[nodiscard]] result<std::size_t> write_some(const char* buf, std::size_t len);
     /// Write `buf` with `h` riding on its first byte. Returns bytes written
     /// (at least one, or an error): the handle went with them.
-    [[nodiscard]] result<std::size_t> send_with(borrowed_handle h, const char* buf, std::size_t len);
+    [[nodiscard]] result<std::size_t> send_with(borrowed_handle h, const char* buf, std::size_t len) {
+        return send_with(std::span<const borrowed_handle>{&h, 1}, buf, len);
+    }
+    /// The same with several, at most max_passed: they arrive together, in
+    /// this order. The caller keeps its own either way.
+    [[nodiscard]] result<std::size_t> send_with(std::span<const borrowed_handle> hs, const char* buf, std::size_t len);
+    static constexpr std::size_t max_passed = 32;
+
+    /// Who connected (or was connected to). not_supported where the OS
+    /// doesn't say (Windows).
+    [[nodiscard]] result<peer_identity> peer() const;
 
     /// Room for bursts in flight (each way), where the OS lets us ask.
     void set_buffers(int bytes) noexcept;
@@ -113,14 +134,17 @@ class local_listener {
     [[nodiscard]] borrowed_handle handle() const noexcept { return h_.borrow(); }
     [[nodiscard]] explicit operator bool() const noexcept { return h_.valid(); }
 
-    /// The next waiting connection, or nullopt when none is.
+    /// The next waiting connection, or nullopt when none is. Out of
+    /// descriptors, the one waiting is turned away and that is the error: left
+    /// in the queue it would keep the listener readable, and its loop spinning.
     [[nodiscard]] result<std::optional<local_stream>> accept();
 
     [[nodiscard]] native_handle release() noexcept { return h_.release(); }
-    void close() noexcept { h_.reset(); }
+    void close() noexcept { h_.reset(); spare_.reset(); }
 
   private:
     socket_handle h_;
+    owned_handle  spare_;   ///< POSIX: a descriptor held back, to turn one away with
 };
 
 /// Can a handle travel with bytes on a local_stream here?

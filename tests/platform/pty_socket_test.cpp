@@ -12,12 +12,23 @@
 #include <jaal/meta/target.hpp>
 #include <jaal/platform.hpp>
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
+
+#if !JAAL_OS_WINDOWS
+#  include <cerrno>
+#  include <csignal>
+#  include <fcntl.h>
+#  include <sys/resource.h>
+#  include <sys/time.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
 
 using namespace std::chrono_literals;
 namespace pf = jaal::platform;
@@ -189,6 +200,191 @@ int socket_test() {
     return 0;
 }
 
+/// wait_once: nothing, one side, the same handle both ways, a hangup.
+int once_test() {
+    auto p = pf::local_stream::pair();
+    CHECK(p.has_value());
+    auto& [a, b] = *p;
+    std::array<pf::wait_item, 3> set{{{.h = a.handle().get()}, {}, {.h = b.handle().get()}}};
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(pf::wait_once(set, 60ms).value() == 0);
+    CHECK(std::chrono::steady_clock::now() - t0 >= 50ms);
+    CHECK(!set[0].ready && !set[1].ready && !set[2].ready);
+    CHECK(b.write_all("x", 1).has_value());
+    CHECK(pf::wait_once(set, 5s).value() == 1);
+    CHECK(set[0].ready && !set[1].ready && !set[2].ready);
+    std::array<pf::wait_item, 2> both{{{.h = b.handle().get(), .what = pf::interest::read},
+                                       {.h = b.handle().get(), .what = pf::interest::write}}};
+    CHECK(pf::wait_once(both, 5s).value() == 1);
+    CHECK(!both[0].ready && both[1].ready);
+    b.close();
+    char buf[8];
+    CHECK(a.read_some(buf, sizeof buf).value() == 1);
+    std::array<pf::wait_item, 1> gone{{{.h = a.handle().get()}}};
+    CHECK(pf::wait_once(gone, 5s).value() == 1 && gone[0].ready);
+    CHECK(a.read_some(buf, sizeof buf).value() == 0);
+    return 0;
+}
+
+#if !JAAL_OS_WINDOWS
+void on_alarm(int) {}
+
+/// All a pty says until its end.
+std::string all_of(pf::native_pty& p) {
+    std::string out;
+    char buf[4096];
+    for (;;) {
+        const auto n = p.read_some(buf, sizeof buf);
+        if (n && *n > 0) { out.append(buf, *n); continue; }
+        if (n || n.error().code != std::errc::operation_would_block) return out;
+        std::array<pf::wait_item, 1> w{{{.h = p.output().get()}}};
+        if (pf::wait_once(w, 10s).value_or(0) == 0) return out + "<silent>";
+    }
+}
+
+/// keeps_exit: how the program ended is there to ask for, once; arg0 and
+/// env_without reach it; one that isn't there leaves no zombie.
+int exit_test() {
+    ::setenv("JAAL_T_GONE", "still here", 1);
+    pf::pty_spec s;
+    s.argv        = {"/bin/sh", "-c", "echo \"$0:${JAAL_T_GONE-gone}\"; exit 7"};
+    s.env_without = {"JAAL_T_GONE"};
+    s.keeps_exit  = true;
+    auto p = pf::native_pty::spawn(s);
+    CHECK(p.has_value());
+    CHECK(all_of(*p).find(":gone") != std::string::npos);
+    auto st = pf::reap_child(p->id());
+    for (int i = 0; i < 500 && !st && st.error().code == std::errc::operation_would_block; ++i) {
+        ::usleep(10'000);
+        st = pf::reap_child(p->id());
+    }
+    CHECK(st.has_value() && st->how == pf::exit_status::kind::exited && st->code == 7);
+    CHECK(pf::reap_child(p->id()).error().code == std::errc::no_child_process);
+    (void)p->release();   // reaped: its id is nobody's to signal
+
+    s.argv = {"/bin/sh", "-c", "sleep 30"};
+    auto h = pf::native_pty::spawn(s);
+    CHECK(h.has_value());
+    CHECK(pf::reap_child(h->id()).error().code == std::errc::operation_would_block);
+    pf::hang_up(h->id());
+    st = pf::reap_child(h->id());
+    for (int i = 0; i < 500 && !st; ++i) {
+        ::usleep(10'000);
+        st = pf::reap_child(h->id());
+    }
+    CHECK(st.has_value() && st->how == pf::exit_status::kind::signalled && st->code == SIGHUP);
+    (void)h->release();
+
+    s.argv = {"/bin/sh"};
+    s.arg0 = "named";
+    auto n = pf::native_pty::spawn(s);
+    CHECK(n.has_value());
+    CHECK(n->write_some("echo \"<$0>\"; exit\n", 18).value() == 18);
+    CHECK(all_of(*n).find("<named>") != std::string::npos);
+    st = pf::reap_child(n->id());
+    for (int i = 0; i < 500 && !st; ++i) {
+        ::usleep(10'000);
+        st = pf::reap_child(n->id());
+    }
+    CHECK(st.has_value() && st->code == 0);
+    (void)n->release();
+
+    s.argv = {"/nonexistent/jaal-shell"};
+    CHECK(!pf::native_pty::spawn(s).has_value());
+    int left = 0;
+    CHECK(::waitpid(-1, &left, WNOHANG) < 0 && errno == ECHILD);   // no child of ours is left
+    return 0;
+}
+
+/// What only POSIX has: a signal ends wait_once, handles travel together and
+/// in order, the peer is known, a socket is taken over, and a listener out of
+/// descriptors turns one away instead of staying readable.
+int posix_socket_test() {
+    auto p = pf::local_stream::pair();
+    CHECK(p.has_value());
+    auto& [a, b] = *p;
+    {
+        struct sigaction sa{}, was{};
+        sa.sa_handler = on_alarm;
+        CHECK(::sigaction(SIGALRM, &sa, &was) == 0);
+        const itimerval soon{{0, 20'000}, {0, 20'000}}, never{};   // (again and again: one before the wait is lost)
+        ::setitimer(ITIMER_REAL, &soon, nullptr);
+        std::array<pf::wait_item, 1> set{{{.h = a.handle().get()}}};
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto n = pf::wait_once(set, 10s);
+        ::setitimer(ITIMER_REAL, &never, nullptr);
+        ::sigaction(SIGALRM, &was, nullptr);
+        CHECK(n.has_value() && *n == 0 && std::chrono::steady_clock::now() - t0 < 5s);
+    }
+    const auto who = b.peer();
+    CHECK(who.has_value() && who->same_user);
+#if JAAL_OS_LINUX
+    CHECK(who->process == static_cast<std::uint64_t>(::getpid()));
+#endif
+    // as many as may go at once: each one end of a pipe that holds its number
+    std::vector<pf::owned_handle> mine;
+    std::vector<pf::borrowed_handle> give;
+    for (std::size_t i = 0; i < pf::local_stream::max_passed; ++i) {
+        int fds[2];
+        CHECK(::pipe(fds) == 0);
+        const char c = static_cast<char>('0' + i);
+        CHECK(::write(fds[1], &c, 1) == 1);
+        ::close(fds[1]);
+        mine.emplace_back(fds[0]);
+        give.push_back(mine.back().borrow());
+    }
+    CHECK(a.send_with(give, "m", 1).value() == 1);
+    give.push_back(give.front());
+    CHECK(!a.send_with(give, "m", 1).has_value());
+    mine.clear();
+    std::vector<pf::owned_handle> got;
+    char buf[8];
+    CHECK(b.read_some(buf, sizeof buf, got).value() == 1 && buf[0] == 'm');
+    CHECK(got.size() == pf::local_stream::max_passed);
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        CHECK((::fcntl(got[i].get(), F_GETFD) & FD_CLOEXEC) != 0);
+        CHECK(::read(got[i].get(), buf, 1) == 1 && buf[0] == static_cast<char>('0' + i));
+    }
+    got.clear();
+
+    const auto fd = b.release();
+    ::fcntl(fd, F_SETFL, 0);
+    ::fcntl(fd, F_SETFD, 0);
+    auto again = pf::local_stream::adopt(fd);
+    CHECK((::fcntl(fd, F_GETFL) & O_NONBLOCK) != 0 && (::fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
+    CHECK(a.write_all("y", 1).has_value() && again.read_some(buf, sizeof buf).value() == 1);
+
+    const std::string path = pf::join_path(pf::runtime_dir("jaal-test-" + std::to_string(pf::current_pid())), "full.sock");
+    pf::make_parent_dirs(path);
+    pf::remove_socket_path(path);
+    auto l = pf::local_listener::listen(path);
+    CHECK(l.has_value());
+    auto c = pf::local_stream::connect(path);
+    CHECK(c.has_value());
+    rlimit was{};
+    CHECK(::getrlimit(RLIMIT_NOFILE, &was) == 0);
+    std::vector<pf::owned_handle> all;
+    const rlimit few{64, was.rlim_max};
+    CHECK(::setrlimit(RLIMIT_NOFILE, &few) == 0);
+    for (int f; (f = ::open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0;) all.emplace_back(f);
+    const auto full = l->accept();
+    std::array<pf::wait_item, 1> set{{{.h = l->handle().get()}}};
+    const auto after = pf::wait_once(set, 50ms);
+    all.clear();
+    ::setrlimit(RLIMIT_NOFILE, &was);
+    CHECK(!full.has_value() && full.error().code == std::errc::too_many_files_open);
+    CHECK(after.has_value() && *after == 0);                            // nobody left waiting
+    CHECK(c->read_blocking(buf, sizeof buf, 5000).value_or(9) == 0);   // it was told
+    auto d = pf::local_stream::connect(path);
+    CHECK(d.has_value());
+    const auto next = l->accept();
+    CHECK(next.has_value() && next->has_value());                       // and the next one is let in
+    l->close();
+    pf::remove_socket_path(path);
+    return 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -197,12 +393,17 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     if (only != "pty") {
         if (int rc = socket_test()) return rc;
+        if (int rc = once_test()) return rc;
+#if !JAAL_OS_WINDOWS
+        if (int rc = posix_socket_test()) return rc;
+#endif
         std::fprintf(stderr, "socket ok\n");
     }
     if (only != "socket") {
         if (int rc = pty_test()) return rc;
 #if !JAAL_OS_WINDOWS
         if (int rc = env_test()) return rc;
+        if (int rc = exit_test()) return rc;
 #endif
         std::fprintf(stderr, "pty ok\n");
     }

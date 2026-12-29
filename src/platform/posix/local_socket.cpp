@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -60,6 +61,9 @@ result<sockaddr_un> address(const std::string& path) {
 
 bool would_block(int e) noexcept { return e == EAGAIN || e == EWOULDBLOCK; }
 
+/// The descriptor a listener holds back (local_listener::accept).
+owned_handle spare_handle() noexcept { return owned_handle{::open("/dev/null", O_RDONLY | O_CLOEXEC)}; }
+
 }  // namespace
 
 void socket_handle::reset() noexcept {
@@ -72,6 +76,38 @@ void remove_socket_path(const std::string& path) noexcept { ::unlink(path.c_str(
 std::size_t max_socket_path() noexcept { return sizeof(sockaddr_un{}.sun_path) - 1; }
 
 // ── stream ──────────────────────────────────────────────────────────────
+
+local_stream local_stream::adopt(native_handle h) noexcept {
+    if (h >= 0) {
+        ::fcntl(h, F_SETFD, FD_CLOEXEC);
+        ::fcntl(h, F_SETFL, ::fcntl(h, F_GETFL) | O_NONBLOCK);
+        no_sigpipe(h);
+    }
+    return local_stream{socket_handle{h}};
+}
+
+result<peer_identity> local_stream::peer() const {
+    peer_identity who;
+#if JAAL_OS_LINUX
+    ucred     c{};
+    socklen_t n = sizeof c;
+    if (::getsockopt(h_.get(), SOL_SOCKET, SO_PEERCRED, &c, &n) != 0)
+        return std::unexpected(errno_error("local socket: SO_PEERCRED"));
+    who.process   = c.pid > 0 ? static_cast<std::uint64_t>(c.pid) : 0;
+    who.same_user = c.uid == ::getuid();
+#else
+    ::uid_t uid = 0;
+    ::gid_t gid = 0;
+    if (::getpeereid(h_.get(), &uid, &gid) != 0) return std::unexpected(errno_error("local socket: getpeereid"));
+    who.same_user = uid == ::getuid();
+#  if defined(LOCAL_PEERPID)
+    ::pid_t   pid = 0;
+    socklen_t n   = sizeof pid;
+    if (::getsockopt(h_.get(), SOL_LOCAL, LOCAL_PEERPID, &pid, &n) == 0 && pid > 0) who.process = static_cast<std::uint64_t>(pid);
+#  endif
+#endif
+    return who;
+}
 
 result<local_stream> local_stream::connect(const std::string& path) {
     auto a = address(path);
@@ -119,13 +155,13 @@ result<std::size_t> local_stream::read_some(char* buf, std::size_t cap) {
 
 result<std::size_t> local_stream::read_some(char* buf, std::size_t cap, std::vector<owned_handle>& got) {
     iovec iov{buf, cap};
-    alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int) * 8)];
+    alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int) * max_passed)];
     msghdr mh{};
     mh.msg_iov = &iov;
     mh.msg_iovlen = 1;
-    mh.msg_control = ctl;
-    mh.msg_controllen = sizeof ctl;
     for (;;) {
+        mh.msg_control = ctl;   // (recvmsg writes both back)
+        mh.msg_controllen = sizeof ctl;
 #if defined(MSG_CMSG_CLOEXEC)
         const ssize_t n = ::recvmsg(h_.get(), &mh, MSG_CMSG_CLOEXEC);
 #else
@@ -165,26 +201,30 @@ result<std::size_t> local_stream::write_some(const char* buf, std::size_t len) {
     }
 }
 
-result<std::size_t> local_stream::send_with(borrowed_handle h, const char* buf, std::size_t len) {
+result<std::size_t> local_stream::send_with(std::span<const borrowed_handle> hs, const char* buf, std::size_t len) {
     if (len == 0) return std::unexpected(error::make(std::errc::invalid_argument, "local socket: send_with nothing"));
+    if (hs.empty() || hs.size() > max_passed)
+        return std::unexpected(error::make(std::errc::invalid_argument, "local socket: send_with too few or too many handles"));
     // sendmsg's iovec is non-const by history (the kernel only reads it):
     // the bytes go from a copy we own. (A frame is a few bytes.)
     std::string copy(buf, len);
     iovec iov{};
     iov.iov_base = copy.data();
     iov.iov_len = copy.size();
-    alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int))]{};
+    alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int) * max_passed)]{};
     msghdr mh{};
     mh.msg_iov = &iov;
     mh.msg_iovlen = 1;
     mh.msg_control = ctl;
-    mh.msg_controllen = sizeof ctl;
+    mh.msg_controllen = CMSG_SPACE(sizeof(int) * hs.size());
     cmsghdr* cm = CMSG_FIRSTHDR(&mh);
     cm->cmsg_level = SOL_SOCKET;
     cm->cmsg_type = SCM_RIGHTS;
-    cm->cmsg_len = CMSG_LEN(sizeof(int));
-    const int fd = h.get();
-    std::memcpy(CMSG_DATA(cm), &fd, sizeof fd);
+    cm->cmsg_len = CMSG_LEN(sizeof(int) * hs.size());
+    for (std::size_t i = 0; i < hs.size(); ++i) {
+        const int fd = hs[i].get();
+        std::memcpy(CMSG_DATA(cm) + i * sizeof fd, &fd, sizeof fd);
+    }
     for (;;) {
         const ssize_t n = ::sendmsg(h_.get(), &mh, kSendFlags);
         if (n > 0) return static_cast<std::size_t>(n);
@@ -238,7 +278,9 @@ result<local_listener> local_listener::listen(const std::string& path) {
     if (::bind(s.get(), reinterpret_cast<const sockaddr*>(&*a), sizeof *a) != 0)
         return std::unexpected(errno_error("local socket: bind"));
     if (::listen(s.get(), 64) != 0) return std::unexpected(errno_error("local socket: listen"));
-    return local_listener{std::move(s)};
+    local_listener l{std::move(s)};
+    l.spare_ = spare_handle();
+    return l;
 }
 
 local_listener local_listener::adopt(native_handle h) noexcept {
@@ -246,7 +288,9 @@ local_listener local_listener::adopt(native_handle h) noexcept {
         ::fcntl(h, F_SETFD, FD_CLOEXEC);
         ::fcntl(h, F_SETFL, ::fcntl(h, F_GETFL) | O_NONBLOCK);
     }
-    return local_listener{socket_handle{h}};
+    local_listener l{socket_handle{h}};
+    l.spare_ = spare_handle();
+    return l;
 }
 
 result<std::optional<local_stream>> local_listener::accept() {
@@ -266,7 +310,13 @@ result<std::optional<local_stream>> local_listener::accept() {
         }
         if (errno == EINTR) continue;
         if (would_block(errno) || errno == ECONNABORTED) return std::optional<local_stream>{};
-        return std::unexpected(errno_error("local socket: accept"));
+        const error e = errno_error("local socket: accept");
+        if ((errno == EMFILE || errno == ENFILE) && spare_) {
+            spare_.reset();
+            if (const int away = ::accept(h_.get(), nullptr, nullptr); away >= 0) ::close(away);
+            spare_ = spare_handle();
+        }
+        return std::unexpected(e);
     }
 }
 

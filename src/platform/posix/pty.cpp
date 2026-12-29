@@ -202,6 +202,7 @@ result<posix_pty> posix_pty::spawn(const pty_spec& spec) {
     for (auto& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
     if (!arg0.empty()) argv[0] = arg0.data();
+    else if (!spec.arg0.empty()) { arg0 = spec.arg0; argv[0] = arg0.data(); }
 
     std::vector<std::string> env_store;
     for (char** e = environ; !spec.env_is_complete && e && *e; ++e) {
@@ -210,6 +211,7 @@ result<posix_pty> posix_pty::spawn(const pty_spec& spec) {
         bool replaced = false;
         for (const auto& [k, v] : spec.env)
             if (eq != std::string_view::npos && kv.substr(0, eq) == k) { replaced = true; break; }
+        for (const auto& k : spec.env_without) replaced = replaced || kv.substr(0, eq) == k;
         if (!replaced) env_store.emplace_back(kv);
     }
     for (const auto& [k, v] : spec.env) env_store.push_back(k + "=" + v);
@@ -244,6 +246,14 @@ result<posix_pty> posix_pty::spawn(const pty_spec& spec) {
     ws.ws_col = static_cast<unsigned short>(spec.cols > 0 ? spec.cols : 80);
     ws.ws_row = static_cast<unsigned short>(spec.rows > 0 ? spec.rows : 24);
     ::ioctl(master, TIOCSWINSZ, &ws);
+#ifdef IUTF8
+    // Input is UTF-8: backspace at a line the tty edits (`read`, `cat`) takes a
+    // whole character, not its last byte.
+    if (termios t{}; ::tcgetattr(slave, &t) == 0) {
+        t.c_iflag |= IUTF8;
+        (void)::tcsetattr(slave, TCSANOW, &t);
+    }
+#endif
 
     int rp[2];
     if (::pipe(rp) != 0) {
@@ -262,9 +272,12 @@ result<posix_pty> posix_pty::spawn(const pty_spec& spec) {
     }
     if (middle == 0) {
         // ── the middle: start the child and leave at once ───────────────
-        const ::pid_t child = ::fork();
-        if (child < 0) { say(rp[1], 2, errno); ::_exit(0); }
-        if (child > 0) { say(rp[1], 1, static_cast<int>(child)); ::_exit(0); }
+        // (keeps_exit: there is none, this is the child)
+        if (!spec.keeps_exit) {
+            const ::pid_t child = ::fork();
+            if (child < 0) { say(rp[1], 2, errno); ::_exit(0); }
+            if (child > 0) { say(rp[1], 1, static_cast<int>(child)); ::_exit(0); }
+        }
 
         // ── the child: a session of its own, the slave its terminal ─────
         ::setsid();
@@ -273,10 +286,10 @@ result<posix_pty> posix_pty::spawn(const pty_spec& spec) {
         ::dup2(slave, 1);
         ::dup2(slave, 2);
         if (slave > 2) ::close(slave);
-        // Every disposition a daemon may have changed, back to the default
+        // Every disposition a host may have changed, back to the default
         // (handlers reset on exec by themselves; SIG_IGN and the mask don't).
-        for (int s : {SIGPIPE, SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH})
-            ::signal(s, SIG_DFL);
+        for (int s = 1; s < NSIG; ++s)
+            if (s != SIGKILL && s != SIGSTOP) ::signal(s, SIG_DFL);
         sigset_t none;
         sigemptyset(&none);
         ::sigprocmask(SIG_SETMASK, &none, nullptr);
@@ -290,21 +303,26 @@ result<posix_pty> posix_pty::spawn(const pty_spec& spec) {
     ::close(slave);
     ::close(rp[1]);
     int st = 0;
-    while (::waitpid(middle, &st, 0) < 0 && errno == EINTR) {}   // gone at once
-
-    report r{};
-    const bool heard = hear(rp[0], r);
-    if (!heard || r.tag != 1) {
-        ::close(rp[0]);
-        const int e = heard ? r.value : EIO;
-        return std::unexpected(error::from_errno(e, "posix_pty: fork"));
+    if (spec.keeps_exit) {
+        self.p_->pid = middle;
+    } else {
+        while (::waitpid(middle, &st, 0) < 0 && errno == EINTR) {}   // gone at once
+        report r{};
+        const bool heard = hear(rp[0], r);
+        if (!heard || r.tag != 1) {
+            ::close(rp[0]);
+            const int e = heard ? r.value : EIO;
+            return std::unexpected(error::from_errno(e, "posix_pty: fork"));
+        }
+        self.p_->pid = r.value;
     }
-    self.p_->pid = r.value;
     report after{};
     const bool failed = hear(rp[0], after) && after.tag == 3;
     ::close(rp[0]);
     if (failed) {
         self.p_->hung = true;   // nothing to hang up: it never ran
+        if (spec.keeps_exit)
+            while (::waitpid(middle, &st, 0) < 0 && errno == EINTR) {}
         return std::unexpected(error::from_errno(after.value, "posix_pty: exec"));
     }
     set_nonblocking(master);

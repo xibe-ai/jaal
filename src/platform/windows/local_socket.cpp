@@ -111,6 +111,18 @@ std::size_t max_socket_path() noexcept { return sizeof(sockaddr_un{}.sun_path) -
 
 // ── stream ──────────────────────────────────────────────────────────────
 
+local_stream local_stream::adopt(native_handle h) noexcept {
+    if (is_valid(h)) {
+        nonblocking(as_socket(h));
+        ::SetHandleInformation(static_cast<HANDLE>(h), HANDLE_FLAG_INHERIT, 0);
+    }
+    return local_stream{socket_handle{h}};
+}
+
+result<peer_identity> local_stream::peer() const {
+    return std::unexpected(error::make(std::errc::not_supported, "local socket: Windows doesn't say who the peer is"));
+}
+
 result<local_stream> local_stream::connect(const std::string& path) {
     auto a = address(path);
     if (!a) return std::unexpected(a.error());
@@ -175,7 +187,7 @@ result<std::size_t> local_stream::write_some(const char* buf, std::size_t len) {
     return std::unexpected(wsa_error("local socket: write"));
 }
 
-result<std::size_t> local_stream::send_with(borrowed_handle, const char*, std::size_t) {
+result<std::size_t> local_stream::send_with(std::span<const borrowed_handle>, const char*, std::size_t) {
     return std::unexpected(error::make(std::errc::not_supported, "local socket: handles don't travel on Windows"));
 }
 

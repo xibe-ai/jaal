@@ -716,6 +716,23 @@ result<std::uint64_t> start_detached(const process_spec& spec) {
     return static_cast<std::uint64_t>(said[0]);
 }
 
+result<exit_status> reap_child(std::uint64_t id) {
+    const auto pid = static_cast<::pid_t>(id);
+    if (pid <= 0) return std::unexpected(error::make(std::errc::no_child_process, "reap_child"));   // (0, -1: any child)
+    int st = 0;
+    ::pid_t r;
+    do r = ::waitpid(pid, &st, WNOHANG);
+    while (r < 0 && errno == EINTR);
+    if (r < 0) return std::unexpected(error::from_errno(errno, "reap_child: waitpid"));
+    if (r == 0) return std::unexpected(error::make(std::errc::operation_would_block, "reap_child"));
+    if (WIFSIGNALED(st)) return exit_status{exit_status::kind::signalled, WTERMSIG(st)};
+    return exit_status{exit_status::kind::exited, WEXITSTATUS(st)};
+}
+
+void hang_up(std::uint64_t id) noexcept {
+    if (const auto pid = static_cast<::pid_t>(id); pid > 0) (void)::kill(pid, SIGHUP);
+}
+
 bool posix_process::tree_is_exact() const noexcept { return false; }
 bool posix_process::exit_is_exact() const noexcept { return p_->exit_exact; }
 std::uint64_t posix_process::id() const noexcept {

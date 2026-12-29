@@ -213,4 +213,16 @@ concept Process =
 /// Its pid, once it runs; an error when it could not be started at all.
 [[nodiscard]] result<std::uint64_t> start_detached(const process_spec& spec);
 
+// ── a child known by its id alone ─────────────────────────────────────
+
+/// How child `id` of this process ended, reaping it: a pty's (keeps_exit), or
+/// one started before an exec, whose object is gone and whose child it still
+/// is. Never waits: would_block while it runs; no_child_process when it is not
+/// ours or was reaped. not_supported on Windows, which has no such children.
+[[nodiscard]] result<exit_status> reap_child(std::uint64_t id);
+
+/// Tell child `id` its terminal is gone (SIGHUP). Only for one not reaped yet:
+/// until then its id is nobody else's. Nothing on Windows.
+void hang_up(std::uint64_t id) noexcept;
+
 }  // namespace jaal::platform

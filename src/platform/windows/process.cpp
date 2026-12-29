@@ -281,6 +281,12 @@ result<std::uint64_t> start_detached(const process_spec& spec) {
     return static_cast<std::uint64_t>(pi.dwProcessId);
 }
 
+result<exit_status> reap_child(std::uint64_t) {
+    return std::unexpected(error::make(std::errc::not_supported, "reap_child: Windows has no children to reap"));
+}
+
+void hang_up(std::uint64_t) noexcept {}
+
 result<windows_process> windows_process::spawn(const process_spec& spec) {
     if (spec.argv.empty())
         return std::unexpected(error::make(std::errc::invalid_argument,

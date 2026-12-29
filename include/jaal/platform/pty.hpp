@@ -29,10 +29,11 @@
 //   * hangup() is the terminal going away (SIGHUP to the session /
 //     ClosePseudoConsole): programs are told, as they would be by closing a
 //     terminal window. The destructor hangs up and does not wait.
-//   * the child is never this process's to reap. POSIX starts it detached
-//     (a double fork: init adopts it), Windows holds only its handle. So no
-//     SIGCHLD, no zombie, and no exit status: a terminal has none either --
-//     what it has is an end, and the end is the output's.
+//   * the child is not this process's to reap, unless asked (keeps_exit).
+//     POSIX starts it detached (a double fork: init adopts it), Windows holds
+//     only its handle. So no SIGCHLD, no zombie, and no exit status: a
+//     terminal has none either -- what it has is an end, and the end is the
+//     output's.
 //
 // WHAT IS DELIBERATELY NOT HERE
 //
@@ -63,6 +64,15 @@ struct pty_spec {
     /// (Windows: SystemRoot), complete still means layered.
     std::vector<std::pair<std::string, std::string>> env;
     bool env_is_complete = false;
+    /// Names the child does not get though the parent has them (COLUMNS and
+    /// LINES: the size of some other terminal). `env` wins over it. POSIX.
+    std::vector<std::string> env_without;
+    /// What the program finds as its argv[0]; empty: argv[0] itself. POSIX.
+    std::string arg0;
+    /// The child stays this process's own, for a host that shows how a program
+    /// ended: reap_child(id()) says it, and the host must ask, or a zombie
+    /// stays. It is still a child after an exec. POSIX.
+    bool keeps_exit = false;
     /// Empty inherits the parent's; a directory that doesn't exist falls back
     /// to the home directory rather than failing the spawn.
     std::string cwd;

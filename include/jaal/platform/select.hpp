@@ -21,6 +21,7 @@
 #include "pty.hpp"
 #include "session.hpp"
 #include "signal.hpp"
+#include "wait_once.hpp"
 
 #if JAAL_PLATFORM_WINDOWS
 #  include "windows/console_signals.hpp"
