@@ -20,7 +20,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#if __has_include(<execinfo.h>)
+// (Android has the header always and the calls from 13 on; its own crash report has the stack)
+#if __has_include(<execinfo.h>) && !JAAL_OS_ANDROID
 #  include <execinfo.h>
 #  define JAAL_HAVE_BACKTRACE 1
 #else
