@@ -28,6 +28,12 @@
 
 #if JAAL_OS_LINUX
 #  include <sys/syscall.h>
+#  ifndef SYS_pidfd_send_signal
+#    define SYS_pidfd_send_signal 424
+#  endif
+#  ifndef SYS_pidfd_open
+#    define SYS_pidfd_open 434
+#  endif
 #endif
 
 // POSIX requires the program to declare environ itself; glibc leaks it from
